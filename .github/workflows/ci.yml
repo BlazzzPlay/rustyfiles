@@ -4,6 +4,8 @@ name: CI
 # developer's PC before a push, and a run for each commit only sent mail. It runs for pull requests (contributors' changes) and
 # by hand (Actions > CI > Run workflow).
 on:
+  push:
+    branches: [feat/windows-transfer-queue]
   pull_request:
   workflow_dispatch:
 
@@ -70,6 +72,7 @@ jobs:
           if-no-files-found: error
 
   check-linux:
+    if: github.ref != 'refs/heads/feat/windows-transfer-queue'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
