@@ -456,6 +456,8 @@ pub struct Tracker {
     pub results: std::sync::Mutex<Vec<(PathBuf, PathBuf)>>,
     /// The work waits while this is set: our engine in its own loops, the shell's engine in its progress sink (`Sink::check`).
     pub paused: Arc<AtomicBool>,
+    /// Called with all transfer workers stopped. Waits for the queue to return the slot.
+    pub park: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Copy speed limit in bytes per second; 0 = none (our engine only).
     pub limit: std::sync::atomic::AtomicU64,
     /// Check copies after writing them (our engine only); see [`Tracker::set_verify`].
@@ -519,6 +521,7 @@ impl Tracker {
             cancel,
             results: Default::default(),
             paused: Default::default(),
+            park: None,
             limit: Default::default(),
             verify: Default::default(),
             ask: None,
@@ -555,7 +558,11 @@ impl Sink {
         // for the copies this engine makes (to and from network shares and other places that are no plain disk path, and a paste
         // into the items' own folder): the card said "Paused" and the copy went on.
         while self.tracker.paused.load(Ordering::Relaxed) && !self.tracker.cancel.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let Some(park) = &self.tracker.park {
+                park();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
         }
         if self.tracker.cancel.load(Ordering::Relaxed) { Err(E_ABORT.into()) } else { Ok(()) }
     }

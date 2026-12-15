@@ -932,6 +932,7 @@ pub const EN: &[(&str, &str)] = &[
     ("diğerlerinde ikisi de tutulur", "the rest keep both"),
     ("Hedefte aynı adlı öğeler var", "Items with the same name exist at the destination"),
     ("Duraklatıldı", "Paused"),
+    ("Sırada", "Queued"),
     ("Duraklat", "Pause"),
     ("Devam et", "Resume"),
     ("Kopyaları doğrula", "Verify copies"),

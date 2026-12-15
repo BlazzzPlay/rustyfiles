@@ -1,6 +1,10 @@
 //! Status Center: in-app progress for copy/move/delete with cancel (Files' "StatusCenter").
 //! Work runs on its own thread; progress is throttled before it reaches the UI.
 
+mod queue;
+#[cfg(test)]
+mod queue_tests;
+
 use crate::t;
 use std::path::Path;
 use std::sync::Arc;
@@ -39,7 +43,12 @@ pub struct OpState {
     current: Option<String>,
     phase: OpPhase,
     cancel: Arc<AtomicBool>,
-    /// Our copy engine waits while set (the shell engine ignores it).
+    local: bool,
+    /// User pause, distinct from a worker still parked while waiting its turn.
+    held: bool,
+    launch: Option<futures::channel::oneshot::Sender<bool>>,
+    parked: Option<std::sync::mpsc::Sender<()>>,
+    /// Both engines wait while set.
     paused: Arc<AtomicBool>,
     started: Instant,
     /// A button on the finished operation (the folder organizer's "Geri al"), see [`set_result`].
@@ -95,6 +104,10 @@ impl OpState {
             done: 0,
             current: None,
             phase: OpPhase::Running,
+            local: false,
+            held: false,
+            launch: None,
+            parked: None,
             cancel,
             paused,
             started: Instant::now(),
@@ -119,6 +132,8 @@ impl OpState {
 }
 
 pub struct Ops {
+    active: Option<u64>,
+    pending: Vec<u64>,
     ops: Vec<OpState>,
     next: u64,
     pub open: bool,
@@ -174,7 +189,7 @@ fn fraction_of(done: u32, total: u32, (bytes_done, bytes_total): (u64, u64)) -> 
 }
 
 fn glance_of(ops: &[OpState]) -> Glance {
-    let running = ops.iter().rev().find(|o| o.phase == OpPhase::Running).map(|o| (o.title.clone(), percent_of(o.done, o.total, o.bytes.get())));
+    let running = ops.iter().rev().find(|o| o.phase == OpPhase::Running && !o.queued() && !o.held).map(|o| (o.title.clone(), percent_of(o.done, o.total, o.bytes.get())));
     let failed = ops.iter().rev().find_map(|o| match &o.phase {
         OpPhase::Failed(why) => Some((o.id, why.clone())),
         _ => None,
@@ -189,6 +204,7 @@ pub struct OpsGlobal(pub Entity<Ops>);
 impl Global for OpsGlobal {}
 
 enum Ev {
+    Parked(std::sync::mpsc::Sender<()>),
     Progress(u32, u32, Option<String>),
     /// The copy thread asks about names that already exist and waits for the reply.
     Ask(Vec<rf_win::fastcopy::Conflict>, crate::conflict_dialog::Reply),
@@ -205,7 +221,7 @@ impl Ops {
     }
 
     fn blank() -> Self {
-        Self { ops: Vec::new(), next: 1, open: false, unseen_failure: false, owner: None, in_window: false, auto_closed: None, busy_since: None, pulse: None, pulse_count: 0, all_done: None, done_epoch: 0, ticking: false, expanded: HashSet::new() }
+        Self { active: None, pending: Vec::new(), ops: Vec::new(), next: 1, open: false, unseen_failure: false, owner: None, in_window: false, auto_closed: None, busy_since: None, pulse: None, pulse_count: 0, all_done: None, done_epoch: 0, ticking: false, expanded: HashSet::new() }
     }
 
     /// Open or close the file-name list of operation `id` (clicked on its card, issue 296).
@@ -254,7 +270,7 @@ impl Ops {
         let hours = cx.global::<crate::settings::Settings>().status_clear_hours;
         if hours > 0 {
             let keep_for = Duration::from_secs(u64::from(hours) * 3600);
-            self.ops.retain(|o| o.phase == OpPhase::Running || o.ended.is_none_or(|t| t.elapsed() < keep_for));
+            self.ops.retain(|o| o.local || o.phase == OpPhase::Running || o.ended.is_none_or(|t| t.elapsed() < keep_for));
         }
     }
 
@@ -359,7 +375,7 @@ impl Ops {
         self.ops
             .iter()
             .filter(|o| match &o.phase {
-                OpPhase::Running => true,
+                OpPhase::Running => !o.queued(),
                 OpPhase::Failed(_) => !o.dismissed,
                 _ => o.ended.is_some_and(|e| e.elapsed() < Duration::from_secs(10)),
             })
@@ -371,6 +387,10 @@ impl Ops {
     // them are the thin callers the buttons use.
 
     fn pause_toggled(&mut self, id: u64) {
+        if self.ops.iter().any(|o| o.id == id && o.local) {
+            self.toggle_local(id);
+            return;
+        }
         if let Some(op) = self.ops.iter_mut().find(|o| o.id == id) {
             let now_paused = !op.paused.load(Ordering::Relaxed);
             op.paused.store(now_paused, Ordering::Relaxed);
@@ -388,6 +408,11 @@ impl Ops {
     fn cancelled(&mut self, id: u64) -> Option<std::rc::Rc<std::cell::RefCell<Option<crate::conflict_dialog::Reply>>>> {
         let op = self.ops.iter_mut().find(|o| o.id == id)?;
         op.cancel.store(true, Ordering::Relaxed);
+        self.pending.retain(|&i| i != id);
+        if let Some(start) = op.launch.take() {
+            let _ = start.send(false);
+        }
+        drop(op.parked.take());
         let q = op.question.take()?;
         let reply = q.reply.borrow_mut().take()?;
         let _ = reply.send(None);
@@ -515,7 +540,7 @@ pub(crate) struct OpView {
 impl OpState {
     fn view(&self) -> OpView {
         let running = self.phase == OpPhase::Running;
-        let paused = running && self.paused.load(Ordering::Relaxed);
+        let paused = running && (self.held || self.paused.load(Ordering::Relaxed));
         let b = self.bytes.get();
         let outcome = match &self.phase {
             OpPhase::Running => None,
@@ -621,6 +646,16 @@ pub fn start_with_id(
     work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<bool> + Send + 'static,
     on_done: Option<OnDone>,
 ) -> u64 {
+    start_tracked(cx, title, work, on_done, false)
+}
+
+fn start_tracked(
+    cx: &mut App,
+    title: String,
+    work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<bool> + Send + 'static,
+    on_done: Option<OnDone>,
+    local: bool,
+) -> u64 {
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return 0 };
     let cancel = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
@@ -628,11 +663,19 @@ pub fn start_with_id(
     // questions about the operation go to the window it was started from
     let origin = cx.active_window();
     let (tx, mut rx) = mpsc::unbounded::<Ev>();
+    let (launch, ready) = futures::channel::oneshot::channel();
     let (id, tick) = entity.update(cx, |ops, cx| {
         let id = ops.next;
         ops.next += 1;
         ops.drop_old(cx);
-        ops.ops.push(OpState::new(id, title, cancel.clone(), paused.clone(), bytes.clone()));
+        let mut op = OpState::new(id, title, cancel.clone(), paused.clone(), bytes.clone());
+        op.local = local;
+        if local {
+            op.launch = Some(launch);
+            ops.pending.push(id);
+        }
+        ops.ops.push(op);
+        ops.advance();
         let tick = ops.began();
         // ring pictures an earlier colour left behind are given back to the toolkit now and then (see `transfer_view::release_retired`)
         crate::transfer_view::release_retired(cx);
@@ -661,6 +704,16 @@ pub fn start_with_id(
         cancel,
     );
     tracker.paused = paused;
+    if local {
+        let parked = tx.clone();
+        let stop = tracker.cancel.clone();
+        tracker.park = Some(Arc::new(move || {
+            let (wake, wait) = std::sync::mpsc::channel();
+            if parked.unbounded_send(Ev::Parked(wake)).is_err() || wait.recv().is_err() {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }));
+    }
     tracker.bytes = bytes;
     let atx = tx.clone();
     tracker.ask = Some(Box::new(move |list| {
@@ -696,15 +749,26 @@ pub fn start_with_id(
         let _ = ttx.unbounded_send(Ev::Title(title));
     }));
     let tracker = Arc::new(tracker);
-    std::thread::Builder::new()
-        .name("rf-op".into())
-        .spawn(move || {
-            rf_win::shell::ensure_com();
-            // (a failure the shell's absence causes gets a sentence that says so: shellless.rs)
-            let r = work(tracker).map_err(|e| crate::shellless::op_failure_text(&e));
-            let _ = tx.unbounded_send(Ev::Done(r));
-        })
-        .ok();
+    let launch_worker = move |run: bool| {
+        if !run {
+            let _ = tx.unbounded_send(Ev::Done(Ok(false)));
+            return;
+        }
+        std::thread::Builder::new()
+            .name("rf-op".into())
+            .spawn(move || {
+                rf_win::shell::ensure_com();
+                // (a failure the shell's absence causes gets a sentence that says so: shellless.rs)
+                let r = work(tracker).map_err(|e| crate::shellless::op_failure_text(&e));
+                let _ = tx.unbounded_send(Ev::Done(r));
+            })
+            .ok();
+    };
+    if local {
+        cx.spawn(async move |_| launch_worker(ready.await.unwrap_or(false))).detach();
+    } else {
+        launch_worker(true);
+    }
 
     cx.spawn(async move |cx| {
         let mut ended = false;
@@ -717,10 +781,12 @@ pub fn start_with_id(
             let mut finished = false;
             let mut asks = Vec::new();
             let mut helds = Vec::new();
+            let mut parked = None;
             let _ = entity.update(cx, |ops, cx| {
                 if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
                     for e in evs {
                         match e {
+                            Ev::Parked(wake) => parked = Some(wake),
                             Ev::Ask(list, reply) => {
                                 op.current = Some(t!("Hedefte aynı adlı öğeler var").to_string());
                                 // shared with the dialog: the strip or card of any window can answer too, the first answer wins
@@ -758,7 +824,11 @@ pub fn start_with_id(
                         }
                     }
                 }
+                if let Some(wake) = parked {
+                    ops.park(id, wake);
+                }
                 if finished {
+                    ops.release(id);
                     ops.ended_one();
                     crate::transfer_view::release_retired(cx);
                     if ops.ops.iter().any(|o| o.id == id && matches!(o.phase, OpPhase::Failed(_))) && !ops.open {
@@ -771,8 +841,8 @@ pub fn start_with_id(
                         op.dismissed = true;
                     }
                     // keep a bounded history of finished operations (oldest finished go first)
-                    while ops.ops.len() > HISTORY {
-                        let Some(ix) = ops.ops.iter().position(|o| o.phase != OpPhase::Running) else { break };
+                    while ops.ops.iter().filter(|o| !o.local).count() > HISTORY {
+                        let Some(ix) = ops.ops.iter().position(|o| !o.local && o.phase != OpPhase::Running) else { break };
                         ops.ops.remove(ix);
                     }
                 }
@@ -831,6 +901,7 @@ pub fn start_with_id(
                     op.ended = Some(Instant::now());
                     op.question = None;
                 }
+                ops.release(id);
                 ops.ended_one();
                 ops.unseen_failure |= !ops.open;
                 cx.notify();
@@ -1135,14 +1206,15 @@ fn transfer_now(
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let marker = mark.clone();
     let listed = sources.clone();
-    let id = start_with_id(cx, title, move |t| {
+    let local = !is_shell_name(&dest) && !sources.iter().any(|s| is_shell_name(s));
+    let id = start_tracked(cx, title, move |t| {
         let _arriving = Arriving::bringing(&dest, &sources);
         noted.note(kind, &sources, &dest);
         t.set_verify(verify);
         t.limit.store(limit, Ordering::Relaxed);
         // our engine (conflicts asked in one list); Windows' engine when it is turned off
         // (a phone's folder or an FTP server on either side: only Windows' engine reaches them)
-        let r = if fast && !is_shell_name(&dest) && !sources.iter().any(|s| is_shell_name(s)) {
+        let r = if fast && local {
             rf_win::fastcopy::transfer(kind, &sources, &dest, t.clone())
         } else {
             fileops::transfer_tracked(kind, &sources, &dest, t.clone())
@@ -1169,7 +1241,7 @@ fn transfer_now(
             crate::undo::push(crate::undo::UndoOp::Transferred { kind, pairs });
         }
         r
-    }, Some(on_done));
+    }, Some(on_done), local);
     set_extras(cx, id, Some(words), Some(open_dest), record.then_some(mark));
     set_names(cx, id, &listed);
 }
@@ -2029,7 +2101,7 @@ pub fn render_flyout(ops: &Entity<Ops>, p: &Palette, top: Pixels, cx: &App) -> O
     let mut list = v_flex().gap_1();
     // newest first
     for op in o.ops.iter().rev() {
-        list = list.child(render_op(ops, op, p, cx));
+        list = list.child(render_op(ops, op, p, o.is_expanded(op.id)));
     }
     let (close_e, clear_e) = (ops.clone(), ops.clone());
     let update = update_row(p);
@@ -2109,12 +2181,13 @@ pub fn render_flyout(ops: &Entity<Ops>, p: &Palette, top: Pixels, cx: &App) -> O
     )
 }
 
-fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyElement {
+fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, expanded: bool) -> AnyElement {
     let frac = if op.total > 0 { op.done as f32 / op.total as f32 } else { 0.0 };
-    let is_paused = op.paused.load(Ordering::Relaxed);
+    let is_paused = if op.local { op.held } else { op.paused.load(Ordering::Relaxed) };
     let running = op.phase == OpPhase::Running;
     let (ops_e, op_id) = (ops.clone(), op.id);
     let (status, color, icon) = match &op.phase {
+        OpPhase::Running if op.queued() => (t!("Sırada").to_string(), p.text_secondary, L::LoaderCircle),
         OpPhase::Running if is_paused => (t!("Duraklatıldı").to_string(), p.text_secondary, L::Pause),
         OpPhase::Running => {
             let elapsed = op.started.elapsed().as_secs_f32();
@@ -2164,7 +2237,6 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                     let has_names = op.names.len() >= 2;
                     let op_id = op.id;
                     let ops = ops.clone();
-                    let expanded = ops.read(cx).is_expanded(op_id);
                     div()
                         .id(("op-title", op.id as usize))
                         .text_sm()
@@ -2180,7 +2252,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                         })
                         .child(op.title.clone())
                 })
-                .when(ops.read(cx).is_expanded(op.id), |d| {
+                .when(expanded, |d| {
                     d.child(render_names(&op.names, &p))
                 })
                 .when_some(running.then(|| crate::downloads_view::card_bar(op.id, &p)).flatten(), |d, bar| d.child(bar))
@@ -2792,7 +2864,7 @@ fn panel(ops: &Entity<Ops>, p: &Palette, cx: &App) -> Div {
     let any_finished = o.ops.iter().any(|x| x.phase != OpPhase::Running);
     let mut list = v_flex().gap_1();
     for op in o.ops.iter().rev() {
-        list = list.child(render_op(ops, op, p, cx));
+        list = list.child(render_op(ops, op, p, o.is_expanded(op.id)));
     }
     let clear_e = ops.clone();
     let update = update_row(p);

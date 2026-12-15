@@ -436,6 +436,8 @@ struct Run<'a> {
     /// Speed limit clock: (since, bytes counted since then).
     clock: Mutex<(Instant, u64)>,
     last_report: Mutex<Instant>,
+    /// Workers neither parked nor finished. Only the last can yield the queue slot.
+    awake: Mutex<usize>,
 }
 
 impl Run<'_> {
@@ -452,11 +454,29 @@ impl Run<'_> {
             return;
         }
         let from = Instant::now();
-        while self.tracker.paused.load(Ordering::Relaxed) && !self.cancelled() {
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        self.stop_worker(false);
         let mut c = self.clock.lock().unwrap();
         c.0 += from.elapsed();
+    }
+
+    fn stop_worker(&self, finished: bool) {
+        let mut awake = self.awake.lock().unwrap();
+        *awake -= 1;
+        while self.tracker.paused.load(Ordering::Relaxed) && !self.cancelled() {
+            if *awake == 0 && let Some(park) = &self.tracker.park {
+                // Keep the others behind this gate even across a quick resume/pause.
+                park();
+            } else if finished {
+                return;
+            } else {
+                drop(awake);
+                std::thread::sleep(Duration::from_millis(100));
+                awake = self.awake.lock().unwrap();
+            }
+        }
+        if !finished {
+            *awake += 1;
+        }
     }
 
     fn add(&self, bytes: u64, name: Option<&Path>) {
@@ -720,7 +740,9 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
     }
     let jobs = std::mem::take(&mut p.jobs);
     let tag = journal.as_ref().and_then(|(jr, _)| jr.path.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| std::process::id().to_string());
+    let workers = threads.clamp(1, jobs.len().max(1));
     let run = Run {
+        awake: Mutex::new(workers),
         tracker,
         tag,
         restartable: journal.is_some(),
@@ -734,15 +756,15 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
     let failed = Mutex::new(Vec::new());
     let done = Mutex::new(Vec::new());
     std::thread::scope(|s| {
-        for _ in 0..threads.clamp(1, jobs.len().max(1)) {
+        for _ in 0..workers {
             s.spawn(|| {
                 loop {
                     run.wait_if_paused();
                     if run.cancelled() {
-                        return;
+                        break;
                     }
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(j) = jobs.get(i) else { return };
+                    let Some(j) = jobs.get(i) else { break };
                     match run_job(j, &run) {
                         Ok(()) => {
                             done.lock().unwrap().push(i);
@@ -758,6 +780,7 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
                         }
                     }
                 }
+                run.stop_worker(true);
             });
         }
     });
@@ -941,6 +964,7 @@ fn leftover_tracker(main: &Arc<Tracker>) -> Arc<Tracker> {
     let to = main.clone();
     let mut t = Tracker::new(Box::new(move |total, done, name| (to.on_progress)(total, done, name)), main.cancel.clone());
     t.paused = main.paused.clone();
+    t.park = main.park.clone();
     Arc::new(t)
 }
 
@@ -1552,7 +1576,7 @@ mod tests {
         }
         // the "crash": a third of the files done (most recorded), one partial, one torn temp
         let tag = jr.path.file_stem().unwrap().to_string_lossy().into_owned();
-        let run = Run { tracker: &t, tag: tag.clone(), restartable: true, total: 1, done: AtomicU64::new(0), cancel: AtomicI32::new(0), clock: Mutex::new((Instant::now(), 0)), last_report: Mutex::new(Instant::now()) };
+        let run = Run { awake: Mutex::new(1), tracker: &t, tag: tag.clone(), restartable: true, total: 1, done: AtomicU64::new(0), cancel: AtomicI32::new(0), clock: Mutex::new((Instant::now(), 0)), last_report: Mutex::new(Instant::now()) };
         let n = p.jobs.len();
         for (i, j) in p.jobs.iter().enumerate().take(n / 3) {
             run_job(j, &run).unwrap();
