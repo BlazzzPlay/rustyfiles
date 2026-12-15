@@ -662,6 +662,7 @@ pub struct Workspace {
     places: Entity<Places>,
     images: Entity<ImageCache>,
     ops: Entity<crate::status_center::Ops>,
+    transfers_open: bool,
     preview: Entity<Preview>,
     preview_open: bool,
     /// The window has no room for the open preview pane, which then hides (`preview_room`): the toolbar's button shows it off, and a
@@ -2058,6 +2059,7 @@ impl Workspace {
             places,
             images,
             ops,
+            transfers_open: false,
             preview,
             quick_look: None,
             preview_open: prefs.preview_open,
@@ -6139,6 +6141,10 @@ impl Workspace {
             .child(self.nav_button("up", L::ArrowUp, can_up, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.up(cx))))
             .child(self.nav_button("refresh", L::RotateCw, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
             .child(omnibar)
+            .child(mode_btn("transfer-panel", L::ArrowDownUp, self.transfers_open, "Aktarım ilerlemesi", cx, |this, _, cx| {
+                this.transfers_open = !this.transfers_open;
+                cx.notify();
+            }))
             .child(crate::status_center::render_button(&self.ops, p, cx))
             // Settings as a button of its own (in place of the sidebar's row, when asked for): beside the Status Center, in the row
             // that every page has. On the command bar it was gone wherever the bar is not drawn (Home, the Recycle Bin, Settings
@@ -8666,6 +8672,26 @@ mod sidebar_density_tests {
         }
     }
 }
+const SHELF_W: f32 = 260.;
+const LIST_MIN: f32 = 380.;
+
+fn transfer_panel_width(open: bool, available: f32) -> f32 {
+    if open && available >= LIST_MIN + 260. {
+        (available - LIST_MIN).min(340.)
+    } else {
+        0.
+    }
+}
+
+#[test]
+fn transfer_panel_leaves_room_for_the_list() {
+    assert_eq!(transfer_panel_width(false, 1000.), 0.);
+    assert_eq!(transfer_panel_width(true, 639.), 0.);
+    assert_eq!(transfer_panel_width(true, 640.), 260.);
+    assert_eq!(transfer_panel_width(true, 700.), 320.);
+    assert_eq!(transfer_panel_width(true, 1000.), 340.);
+}
+
 /// The icons-only sidebar, and the width below which a drag collapses to it.
 const RAIL_W: f32 = 56.;
 /// The full sidebar's way out of the rail: the spring's time and how far it swings past its place (a little: it is a panel, not a
@@ -9760,14 +9786,16 @@ impl Render for Workspace {
         let filter_strip = self.render_filter_bar(&p, window, cx);
         // Adaptive layout (as Files does): a narrow window gives the list its room first by
         // hiding the preview, then the sidebar. The settings themselves are not changed.
-        const LIST_MIN: f32 = 380.;
         let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
         let vtab_w = if vertical_tabs {
             vertical_tabs_width(cx.global::<crate::settings::Settings>().vertical_tabs_width, cx.global::<crate::settings::Settings>().vertical_tabs_collapsed)
         } else {
             0.
         };
-        let show_sidebar = self.sidebar_open && self.compact.is_none() && self.viewport_w >= side_w + vtab_w + LIST_MIN;
+        let shelf_w = if self.shelf_open { SHELF_W } else { 0. };
+        let transfer_w = transfer_panel_width(self.transfers_open && self.compact.is_none(), self.viewport_w - vtab_w - shelf_w);
+        let dock_used = if transfer_w > 0. { transfer_w + shelf_w } else { 0. };
+        let show_sidebar = self.sidebar_open && self.compact.is_none() && self.viewport_w >= side_w + vtab_w + dock_used + LIST_MIN;
         // (at the right this is the old rule, `viewport_w >= preview_w + LIST_MIN + sidebar`; at the bottom the height decides)
         let preview_bottom = self.preview_at_bottom(cx);
         let side_used = if show_sidebar { side_w } else { 0. };
@@ -9776,7 +9804,8 @@ impl Render for Workspace {
         let content_side_used = side_used + left_inset + vtab_w;
         // (the height and the split's shape matter only to the bottom position: the right one reads nothing else)
         let (viewport_h, preview_stacked) = if preview_bottom { (f32::from(window.viewport_size().height), self.preview_stacked(cx)) } else { (0., false) };
-        let room_for_preview = self.preview_room(preview_bottom, preview_stacked, content_side_used, viewport_h);
+        let preview_side_used = content_side_used + dock_used;
+        let room_for_preview = self.preview_room(preview_bottom, preview_stacked, preview_side_used, viewport_h);
         // Lenses (the selection pills of the sidebar and of the settings list) exist only while this window shows glass. The sidebar's
         // selected row claims its lens while it is built; a frame without a claim (no selected row, hidden sidebar, the rail) takes it
         // out. The settings lens belongs to the focused pane when that shows Settings: a split tab with Settings in both panes would
@@ -10130,7 +10159,7 @@ impl Render for Workspace {
         };
         let shelf = self.shelf_open.then(|| {
             div()
-                .w(px(260.))
+                .w(px(SHELF_W))
                 .flex_shrink_0()
                 .h_full()
                 .border_l_1()
@@ -10146,7 +10175,7 @@ impl Render for Workspace {
         let narrow_mode = cx.global::<crate::settings::Settings>().preview_narrow_mode;
         let floating_preview = !preview_bottom && !room_for_preview && narrow_mode == crate::settings::NarrowPreviewMode::Float;
         let force_normal_preview = !room_for_preview && narrow_mode == crate::settings::NarrowPreviewMode::Normal;
-        let has_room = room_for_preview || floating_preview || force_normal_preview;
+        let has_room = room_for_preview || ((preview_bottom || transfer_w == 0.) && (floating_preview || force_normal_preview));
         let pane_shown = self.preview_open && self.compact.is_none() && has_room && previewable;
         // the tabs in their column at the left (issue 1790), beside the toolbar and the file list
         let vertical_rail = vertical_tabs.then(|| self.render_vertical_tabs(&p, window, cx));
@@ -10272,7 +10301,7 @@ impl Render for Workspace {
         } else {
             None
         };
-        let bottom_pane = self.preview_bottom_pane(preview_dock::BottomFrame { bottom: preview_bottom, shown: pane_shown, stacked: preview_stacked, side_w: content_side_used, viewport_h }, &p, cx);
+        let bottom_pane = self.preview_bottom_pane(preview_dock::BottomFrame { bottom: preview_bottom, shown: pane_shown, stacked: preview_stacked, side_w: preview_side_used, viewport_h }, &p, cx);
         // the file list's slot, and the row that holds it with the shelf and the preview pane (at the right, or under them)
         let list_slot = div()
             .flex_1()
@@ -10291,6 +10320,16 @@ impl Render for Workspace {
             self.preview_bottom_row(list_slot, shelf, bottom_pane, cx)
         } else {
             h_flex().flex_1().min_h_0().relative().child(list_slot).children(shelf).children(preview).into_any_element()
+        };
+
+        let main_row = if transfer_w > 0. {
+            let panel = self.ops.update(cx, |ops, cx| ops.render_transfer_panel(cx).into_any_element());
+            h_flex().flex_1().min_h_0().min_w_0()
+                .child(v_flex().flex_1().min_w_0().h_full().child(main_row))
+                .child(div().w(px(transfer_w)).flex_shrink_0().h_full().overflow_hidden().border_l_1().border_color(p.divider).child(panel))
+                .into_any_element()
+        } else {
+            main_row
         };
 
         v_flex()
