@@ -38,6 +38,7 @@ impl Ops {
         if op.cancel.load(Ordering::Relaxed) {
             return;
         }
+        op.stats.pause();
         op.parked = Some(wake);
         // Resume may have been clicked before the last worker stopped.
         if !op.held {
@@ -57,7 +58,6 @@ impl Ops {
             self.pending.retain(|&i| i != id);
             if self.active == Some(id) {
                 op.paused.store(true, Ordering::Relaxed);
-                op.stats.pause();
             }
         } else if self.active != Some(id) {
             self.pending.push(id);

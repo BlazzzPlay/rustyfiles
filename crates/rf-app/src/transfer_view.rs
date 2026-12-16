@@ -440,14 +440,14 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
     let pct = v.frac.map(|f| crate::i18n::pct(f * 100.0)).unwrap_or_default();
     let speed = v.pace.speed.filter(|s| *s >= 1.0 && fit.speed).map(speed_text);
     let eta = v.pace.eta_secs.filter(|_| fit.eta).map(eta_text);
-    let text = if v.paused { format!("{} · {}", v.words, t!("Duraklatıldı")) } else { v.words.clone() };
+    let text = if let Some(label) = pause_label(v) { format!("{} · {label}", v.words) } else { v.words.clone() };
     let pause = {
         let ops = ops.clone();
         icon_button(
             ("strip-pause", id as usize),
             p,
-            if v.paused { L::Play } else { L::Pause },
-            if v.paused { t!("Devam et") } else { t!("Duraklat") },
+            if v.paused || v.pausing { L::Play } else { L::Pause },
+            if v.paused || v.pausing { t!("Devam et") } else { t!("Duraklat") },
             move |_, cx| ops.update(cx, |o, cx| o.toggle_pause(id, cx)),
         )
     };
@@ -626,6 +626,16 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
     }
 }
 
+fn pause_label(v: &OpView) -> Option<&'static str> {
+    if v.pausing {
+        Some(t!("Duraklatılıyor"))
+    } else if v.paused {
+        Some(t!("Duraklatıldı"))
+    } else {
+        None
+    }
+}
+
 fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>, cancel: AnyElement) -> Stateful<Div> {
     let id = v.id as usize;
     let vid = v.id;
@@ -638,7 +648,7 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
     };
     let pause = {
         let ops = ops.clone();
-        icon_button(("card-pause", id), p, if v.paused { L::Play } else { L::Pause }, if v.paused { t!("Devam et") } else { t!("Duraklat") }, move |_, cx| {
+        icon_button(("card-pause", id), p, if v.paused || v.pausing { L::Play } else { L::Pause }, if v.paused || v.pausing { t!("Devam et") } else { t!("Duraklat") }, move |_, cx| {
             ops.update(cx, |o, cx| o.toggle_pause(vid, cx))
         })
     };
@@ -649,7 +659,7 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
     // folded to one line: the pace and a thin bar
     if v.collapsed {
         let pace = [Some(pct), speed, eta].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-        let pace = if v.paused { t!("Duraklatıldı").to_string() } else { pace };
+        let pace = pause_label(v).map(str::to_owned).unwrap_or(pace);
         return shell
             .p_2()
             .child(
@@ -689,7 +699,7 @@ fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>
                 .text_xs()
                 .text_color(p.text_secondary)
                 .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(totals.unwrap_or_default()))
-                .child(div().flex_shrink_0().child(if v.paused { t!("Duraklatıldı").to_string() } else { pace })),
+                .child(div().flex_shrink_0().child(pause_label(v).map(str::to_owned).unwrap_or(pace))),
         )
         .child(h_flex().gap_2().items_end().child(div().flex_1().children(bars)).child(pause).child(cancel))
 }

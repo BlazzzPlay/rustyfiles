@@ -8659,7 +8659,16 @@ fn sidebar_row_height(base: f32, compact: bool, medium: bool, extra_compact: boo
 
 #[cfg(test)]
 mod sidebar_density_tests {
-    use super::sidebar_row_height;
+    use super::{sidebar_row_height, transfer_panel_width};
+
+    #[test]
+    fn transfer_panel_leaves_room_for_the_list() {
+        assert_eq!(transfer_panel_width(false, 1000.), 0.);
+        assert_eq!(transfer_panel_width(true, 639.), 0.);
+        assert_eq!(transfer_panel_width(true, 640.), 260.);
+        assert_eq!(transfer_panel_width(true, 700.), 320.);
+        assert_eq!(transfer_panel_width(true, 1000.), 340.);
+    }
 
     #[test]
     fn all_four_densities_keep_their_spacing_in_each_look() {
@@ -8681,15 +8690,6 @@ fn transfer_panel_width(open: bool, available: f32) -> f32 {
     } else {
         0.
     }
-}
-
-#[test]
-fn transfer_panel_leaves_room_for_the_list() {
-    assert_eq!(transfer_panel_width(false, 1000.), 0.);
-    assert_eq!(transfer_panel_width(true, 639.), 0.);
-    assert_eq!(transfer_panel_width(true, 640.), 260.);
-    assert_eq!(transfer_panel_width(true, 700.), 320.);
-    assert_eq!(transfer_panel_width(true, 1000.), 340.);
 }
 
 /// The icons-only sidebar, and the width below which a drag collapses to it.

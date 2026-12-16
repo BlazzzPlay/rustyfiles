@@ -126,6 +126,20 @@ impl OpState {
         }
     }
 
+    // A parked worker still owns files and must keep the process alive; a held
+    // transfer which has never launched owns nothing.
+    fn has_worker(&self) -> bool {
+        self.phase == OpPhase::Running && self.launch.is_none()
+    }
+
+    fn pause_confirmed(&self) -> bool {
+        if self.local {
+            self.parked.is_some() || (self.held && self.launch.is_some())
+        } else {
+            self.paused.load(Ordering::Relaxed)
+        }
+    }
+
     fn secs(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
@@ -286,7 +300,7 @@ impl Ops {
     }
 
     pub fn running(&self) -> usize {
-        self.ops.iter().filter(|o| o.phase == OpPhase::Running).count()
+        self.ops.iter().filter(|o| o.has_worker()).count()
     }
 
     /// For a window that has no Status Center button of its own (the desktop): the newest running operation and the newest failure.
@@ -298,13 +312,13 @@ impl Ops {
     /// paused, red while a failure is unseen.
     fn taskbar(&self) -> rf_win::taskbar_progress::State {
         use rf_win::taskbar_progress::State;
-        let run: Vec<&OpState> = self.ops.iter().filter(|o| o.phase == OpPhase::Running).collect();
+        let run: Vec<&OpState> = self.ops.iter().filter(|o| o.has_worker()).collect();
         let Some(v) = self.overall() else { return State::None };
         if run.iter().all(|o| o.total == 0) {
             State::Busy
         } else if self.unseen_failure {
             State::Error(v)
-        } else if run.iter().all(|o| o.paused.load(Ordering::Relaxed)) {
+        } else if run.iter().all(|o| o.pause_confirmed()) {
             State::Paused(v)
         } else {
             State::Normal(v)
@@ -312,7 +326,7 @@ impl Ops {
     }
 
     fn overall(&self) -> Option<f32> {
-        let run: Vec<&OpState> = self.ops.iter().filter(|o| o.phase == OpPhase::Running).collect();
+        let run: Vec<&OpState> = self.ops.iter().filter(|o| o.has_worker()).collect();
         if run.is_empty() {
             return None;
         }
@@ -332,7 +346,7 @@ impl Ops {
     /// Something runs that is not waiting: its speed and time left change by the clock, not only
     /// by progress reports (a disk that stops answering sends none).
     fn wants_tick(&self) -> bool {
-        self.ops.iter().any(|o| o.phase == OpPhase::Running && !o.paused.load(Ordering::Relaxed))
+        self.ops.iter().any(|o| o.has_worker() && !o.pause_confirmed())
     }
 
     /// An operation ended. When it was the last one of a run long enough to be noticed, the ring
@@ -359,7 +373,7 @@ impl Ops {
     /// total is known, how long since the last run ended, the pulse's id and age in ms).
     fn ring_state(&self) -> RingState {
         let running = self.running() > 0;
-        let known = self.ops.iter().any(|o| o.phase == OpPhase::Running && fraction_of(o.done, o.total, o.bytes.get()).is_some());
+        let known = self.ops.iter().any(|o| o.has_worker() && fraction_of(o.done, o.total, o.bytes.get()).is_some());
         RingState {
             running,
             fraction: if known { self.overall() } else { None },
@@ -452,7 +466,12 @@ impl Ops {
     }
 
     pub(crate) fn toggle_pause(&mut self, id: u64, cx: &mut Context<Self>) {
+        let idle = self.running() == 0;
         self.pause_toggled(id);
+        if idle && self.running() > 0 && self.began() {
+            let ops = cx.entity();
+            keep_ticking(cx, &ops);
+        }
         cx.notify();
     }
 
@@ -527,6 +546,7 @@ pub(crate) struct OpView {
     /// The last minute's speed, 0 ..= 1 a bar.
     pub bars: Vec<f32>,
     pub paused: bool,
+    pub pausing: bool,
     /// Names waiting for an answer: how many.
     pub question: Option<usize>,
     pub stage: Stage,
@@ -540,7 +560,7 @@ pub(crate) struct OpView {
 impl OpState {
     fn view(&self) -> OpView {
         let running = self.phase == OpPhase::Running;
-        let paused = running && (self.held || self.paused.load(Ordering::Relaxed));
+        let paused = running && self.pause_confirmed();
         let b = self.bytes.get();
         let outcome = match &self.phase {
             OpPhase::Running => None,
@@ -565,6 +585,7 @@ impl OpState {
             pace,
             bars: if stage == Stage::Running { self.stats.bars(self.secs()) } else { Vec::new() },
             paused,
+            pausing: running && self.held && !paused,
             question,
             stage,
             collapsed: self.collapsed,
@@ -1241,7 +1262,7 @@ fn transfer_now(
             crate::undo::push(crate::undo::UndoOp::Transferred { kind, pairs });
         }
         r
-    }, Some(on_done), local);
+    }, Some(on_done), true);
     set_extras(cx, id, Some(words), Some(open_dest), record.then_some(mark));
     set_names(cx, id, &listed);
 }
@@ -1434,11 +1455,11 @@ pub fn resume_job(cx: &mut App, job: rf_win::fastcopy::Interrupted) {
     let limit = u64::from(cx.global::<crate::settings::Settings>().copy_speed_limit) << 20;
     let (reread, noted) = reread_after();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| reread(cx));
-    start_with(cx, title, move |t| {
+    start_tracked(cx, title, move |t| {
         noted.note(job.kind, &job.sources, &job.dest);
         t.limit.store(limit, Ordering::Relaxed);
         rf_win::fastcopy::resume(&job.journal, t)
-    }, Some(on_done));
+    }, Some(on_done), true);
 }
 
 pub fn archive_progress_pub(t: &Tracker) -> impl FnMut(rf_archive::Progress) + '_ {
@@ -2188,6 +2209,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, expanded: bool) -> An
     let (ops_e, op_id) = (ops.clone(), op.id);
     let (status, color, icon) = match &op.phase {
         OpPhase::Running if op.queued() => (t!("Sırada").to_string(), p.text_secondary, L::LoaderCircle),
+        OpPhase::Running if is_paused && !op.pause_confirmed() => (t!("Duraklatılıyor").to_string(), p.text_secondary, L::LoaderCircle),
         OpPhase::Running if is_paused => (t!("Duraklatıldı").to_string(), p.text_secondary, L::Pause),
         OpPhase::Running => {
             let elapsed = op.started.elapsed().as_secs_f32();
