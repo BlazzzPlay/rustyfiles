@@ -143,7 +143,7 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
         window_background: crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop),
         ..TitleBar::window_options()
     };
-    match gpui_kit::open_window(options, cx, move |window, cx| {
+    match crate::look::window::open_root_window_now(options, cx, move |window, cx| {
         // it often lies over a main window: with glass behind it, the glass must not bend its picture
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
         cx.new(|cx| {
@@ -580,7 +580,7 @@ impl PropsView {
         let cancel = self.cancel.clone();
         if let Some(path) = self.single().map(Path::to_path_buf) {
             let p = path.clone();
-            let task = cx.background_spawn(async move { load_one(&p) });
+            let task = cx.background_spawn(async move { rf_win::fileinfo::keeping_access_time(&p, || load_one(&p)) });
             cx.spawn_in(window, async move |this, cx| {
                 let l = task.await;
                 let _ = this.update_in(cx, |v, window, cx| {
@@ -684,7 +684,7 @@ impl PropsView {
                         if cancel.load(Ordering::Relaxed) {
                             return;
                         }
-                        let Ok(info) = rf_win::fileinfo::info(p) else { continue };
+                        let Ok(info) = rf_win::fileinfo::info_for_totals(p) else { continue };
                         merge_attrs(&mut acc, info.attrs, i == 0);
                         if info.is_dir {
                             t.sel_dirs += 1;
@@ -760,7 +760,7 @@ impl PropsView {
             })
             .detach();
         } else {
-            let task = cx.background_spawn(async move { rf_win::props::media_props(&path) });
+            let task = cx.background_spawn(async move { rf_win::fileinfo::keeping_access_time(&path, || rf_win::props::media_props(&path)) });
             cx.spawn(async move |this, cx| {
                 let r = task.await;
                 let _ = this.update(cx, |v, cx| {
@@ -2310,7 +2310,12 @@ impl Render for PropsView {
             (_, Some(_)) => Icon::new(L::HardDrive).size(px(40.)).text_color(p.text_secondary).into_any_element(),
             (Some(e), None) => {
                 let dir = self.paths[0].parent().map(Path::to_path_buf).unwrap_or_default();
-                match self.images.update(cx, |c, cx| c.thumbnail(&dir, &e, 96, cx)) {
+                let pic = if e.is_dir() {
+                    self.images.update(cx, |c, cx| c.icon_sized(&dir, &e, 96, cx))
+                } else {
+                    self.images.update(cx, |c, cx| c.thumbnail(&dir, &e, 96, cx))
+                };
+                match pic {
                     Some(im) => img(im).size(px(48.)).object_fit(ObjectFit::Contain).into_any_element(),
                     None => {
                         let cat = crate::icons::category(&e);

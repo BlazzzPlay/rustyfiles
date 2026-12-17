@@ -50,6 +50,8 @@ pub struct OpState {
     parked: Option<std::sync::mpsc::Sender<()>>,
     /// Both engines wait while set.
     paused: Arc<AtomicBool>,
+    /// The worker waits for an answer: a name that exists, a file in use.
+    asking: Arc<AtomicBool>,
     started: Instant,
     /// A button on the finished operation (the folder organizer's "Geri al"), see [`set_result`].
     action: Option<ResultAction>,
@@ -110,6 +112,7 @@ impl OpState {
             parked: None,
             cancel,
             paused,
+            asking: Default::default(),
             started: Instant::now(),
             action: None,
             live: false,
@@ -224,6 +227,8 @@ enum Ev {
     Ask(Vec<rf_win::fastcopy::Conflict>, crate::conflict_dialog::Reply),
     /// The work thread found items another program holds and waits for the "in use" window's answer (try again or not).
     InUse(Vec<std::path::PathBuf>, rf_win::fileops::Held, std::sync::mpsc::Sender<bool>),
+    /// The copy thread found too little room in the folder (bytes needed, bytes free) and waits for the reply.
+    NoRoom(std::path::PathBuf, u64, u64, std::sync::mpsc::Sender<rf_win::fileops::NoRoom>),
     /// The work is other than the card says (see `Tracker::retitle`).
     Title(String),
     Done(Result<bool, String>),
@@ -347,6 +352,11 @@ impl Ops {
     /// by progress reports (a disk that stops answering sends none).
     fn wants_tick(&self) -> bool {
         self.ops.iter().any(|o| o.has_worker() && !o.pause_confirmed())
+    }
+
+    /// Something runs that waits neither for Resume nor for an answer: the PC is kept awake for it.
+    fn works(&self) -> bool {
+        self.ops.iter().any(|o| o.phase == OpPhase::Running && !o.paused.load(Ordering::Relaxed) && !o.asking.load(Ordering::Relaxed))
     }
 
     /// An operation ended. When it was the last one of a run long enough to be noticed, the ring
@@ -614,21 +624,33 @@ const TICK_MS: u64 = 1000;
 /// out from the clock each time a window draws, and a window draws on progress reports: when a
 /// disk or a share stops answering no report comes, and without this the last "45 MB/sn · ~12 sn"
 /// would stay on screen. Stops by itself once nothing runs (nothing wakes anything when idle).
+/// Keeps the PC awake too while something works: Windows does not count disk work as activity.
 fn keep_ticking(cx: &mut App, ops: &Entity<Ops>) {
     let ops = ops.clone();
     cx.spawn(async move |cx| {
+        let mut awake = None;
         loop {
             cx.background_executor().timer(Duration::from_millis(TICK_MS)).await;
-            let go = ops.update(cx, |o, cx| {
+            let (go, works) = ops.update(cx, |o, cx| {
                 if o.running() == 0 {
                     o.ticking = false;
-                    return false;
+                    return (false, false);
                 }
                 if o.wants_tick() {
                     cx.notify();
                 }
-                true
+                (true, o.works())
             });
+            if !works {
+                awake = None;
+            } else if awake.is_none() {
+                let held = cx.update(|cx| cx.prevent_idle_sleep("A file operation is running")).await;
+                if let Err(e) = &held {
+                    log::warn!("the PC is not kept awake: {e:#}");
+                }
+                // (a refusal is kept as well: asked once, not every second)
+                awake = Some(held);
+            }
             if !go {
                 break;
             }
@@ -680,6 +702,7 @@ fn start_tracked(
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return 0 };
     let cancel = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
+    let asking = Arc::new(AtomicBool::new(false));
     let bytes = Arc::new(ByteProgress::default());
     // questions about the operation go to the window it was started from
     let origin = cx.active_window();
@@ -690,6 +713,7 @@ fn start_tracked(
         ops.next += 1;
         ops.drop_old(cx);
         let mut op = OpState::new(id, title, cancel.clone(), paused.clone(), bytes.clone());
+        op.asking = asking.clone();
         op.local = local;
         if local {
             op.launch = Some(launch);
@@ -737,17 +761,21 @@ fn start_tracked(
     }
     tracker.bytes = bytes;
     let atx = tx.clone();
+    let waits = asking.clone();
     tracker.ask = Some(Box::new(move |list| {
         let (rtx, rrx) = std::sync::mpsc::channel();
         atx.unbounded_send(Ev::Ask(list.to_vec(), rtx)).ok()?;
+        waits.store(true, Ordering::Relaxed);
         // no reply (the dialog went away) or the operation cancelled meanwhile = cancel
-        loop {
+        let answer = loop {
             match rrx.recv_timeout(Duration::from_millis(200)) {
-                Ok(answer) => return answer,
+                Ok(answer) => break answer,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !asking_cancel.load(Ordering::Relaxed) => {}
-                Err(_) => return None,
+                Err(_) => break None,
             }
-        }
+        };
+        waits.store(false, Ordering::Relaxed);
+        answer
     }));
     let htx = tx.clone();
     let held_cancel = tracker.cancel.clone();
@@ -756,12 +784,31 @@ fn start_tracked(
         if htx.unbounded_send(Ev::InUse(items.to_vec(), held, rtx)).is_err() {
             return false;
         }
+        asking.store(true, Ordering::Relaxed);
         // no reply (the window went away) or the operation cancelled meanwhile = do not try again
-        loop {
+        let again = loop {
             match rrx.recv_timeout(Duration::from_millis(200)) {
-                Ok(again) => return again,
+                Ok(again) => break again,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !held_cancel.load(Ordering::Relaxed) => {}
-                Err(_) => return false,
+                Err(_) => break false,
+            }
+        };
+        asking.store(false, Ordering::Relaxed);
+        again
+    }));
+    let rtx = tx.clone();
+    let room_cancel = tracker.cancel.clone();
+    tracker.no_room = Some(Box::new(move |folder, need, free| {
+        use rf_win::fileops::NoRoom;
+        let (atx, arx) = std::sync::mpsc::channel();
+        if rtx.unbounded_send(Ev::NoRoom(folder.to_path_buf(), need, free, atx)).is_err() {
+            return NoRoom::Cancel;
+        }
+        loop {
+            match arx.recv_timeout(Duration::from_millis(200)) {
+                Ok(answer) => return answer,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !room_cancel.load(Ordering::Relaxed) => {}
+                Err(_) => return NoRoom::Cancel,
             }
         }
     }));
@@ -803,6 +850,7 @@ fn start_tracked(
             let mut asks = Vec::new();
             let mut helds = Vec::new();
             let mut parked = None;
+            let mut full = Vec::new();
             let _ = entity.update(cx, |ops, cx| {
                 if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
                     for e in evs {
@@ -819,6 +867,10 @@ fn start_tracked(
                             Ev::InUse(items, held, reply) => {
                                 op.current = Some(t!("Kullanımda").to_string());
                                 helds.push((items, held, reply));
+                            }
+                            Ev::NoRoom(folder, need, free, reply) => {
+                                op.current = Some(t!("Yeterli yer yok").to_string());
+                                full.push((folder, need, free, reply));
                             }
                             Ev::Progress(t, d, cur) => {
                                 if t > 0 {
@@ -881,6 +933,14 @@ fn start_tracked(
                 cx.spawn(async move |cx| {
                     let again = crate::ops::settle_in_use(items, why, true, w, cx).await;
                     let _ = reply.send(again);
+                })
+                .detach();
+            }
+            for (folder, need, free, reply) in full {
+                // (no window to ask in: the dropped reply cancels)
+                let Some(w) = cx.update(|cx| origin.or_else(|| cx.active_window()).or_else(|| cx.windows().first().copied())) else { continue };
+                cx.spawn(async move |cx| {
+                    let _ = reply.send(crate::ops::ask_no_room(folder, need, free, w, cx).await);
                 })
                 .detach();
             }
@@ -1153,6 +1213,34 @@ fn transfer_inner(
     transfer_now(cx, kind, sources, dest, record, after);
 }
 
+/// Entries of an archive into the folder `dest`: extracted (only those entries) with progress, then copied into place. WHY
+/// (issue 3235): Shift+F5 in the twin pane returned at once when the active pane was inside an archive, though dragging the same
+/// entries or Ctrl+C / Ctrl+V already extracted them.
+fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf) {
+    let title = format!("{} {} → {}", t!("Arşivden kopyalanıyor:"), named(&sources), short(&dest));
+    let (reread, noted) = reread_after();
+    let on_done: OnDone = Box::new(move |_, cx: &mut App| {
+        reread(cx);
+        cx.refresh_windows();
+    });
+    start_with(
+        cx,
+        title,
+        move |t| {
+            let cancel = t.cancel.clone();
+            let mut prog = archive_progress(&t);
+            let real = match crate::archive_view::extract_items(&sources, &|| cancel.load(Ordering::Relaxed), &mut prog) {
+                Ok(r) => r,
+                Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            noted.note(Transfer::Copy, &real, &dest);
+            fileops::transfer_tracked(Transfer::Copy, &real, &dest, t.clone())
+        },
+        Some(on_done),
+    );
+}
+
 fn transfer_now(
     cx: &mut App,
     kind: Transfer,
@@ -1164,6 +1252,13 @@ fn transfer_now(
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
     if let Some((archive, inner)) = crate::archive_view::split(&dest) {
         crate::archive_view::add_into(cx, archive, inner, sources);
+        return;
+    }
+    // out of an archive (Shift+F5 / F6 in the twin pane, issue 3235): the entries are extracted first, then copied the way the
+    // others are. An archive is never changed by a move, as with Ctrl+X on its entries, so a move here is a copy.
+    // (the names are looked at first: `needs_extract` asks the disk about every source, and this is the interface thread)
+    if sources.first().is_some_and(|p| crate::archive_view::is_browsable_path_by_name(p)) && crate::archive_view::needs_extract(&sources) {
+        copy_out_of_archive(cx, sources, dest);
         return;
     }
     // onto an FTP server: the server's own upload, folders with all they hold (Windows' FTP folder cannot be reached through its
@@ -1504,15 +1599,43 @@ pub enum ExtractTo {
     SmartInto(std::path::PathBuf),
 }
 
+/// The archives to extract for a selection: the parts of one split set (`x.part1.rar`, `x.part2.rar`, ...; `x.7z.001`, `x.7z.002`,
+/// ...) count once, as the set's first part, which reads the others itself. `set_of` gives every part of the set a path belongs to,
+/// first part first (one path for a file that is no part of a set). The order of the selection is kept.
+///
+/// WHY (Discord, 2026-12-17, 1.3.0-beta.2). With every part selected, each part was extracted as an archive of its own: the same
+/// files several times over, with the question about replacing them for each part after the first.
+fn one_per_set(archives: Vec<std::path::PathBuf>, set_of: &dyn Fn(&std::path::Path) -> Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let key = |p: &std::path::Path| p.to_string_lossy().to_lowercase();
+    let mut taken = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for a in archives {
+        if taken.contains(&key(&a)) {
+            continue;
+        }
+        let set = set_of(&a);
+        let first = set.first().cloned().unwrap_or_else(|| a.clone());
+        let fresh = taken.insert(key(&first));
+        taken.extend(set.iter().map(|p| key(p)));
+        taken.insert(key(&a));
+        if fresh {
+            out.push(if set.len() > 1 { first } else { a });
+        }
+    }
+    out
+}
+
 /// Extracts each archive as its own job. Protected ones ask for their password one after the
 /// other (probed off the UI thread); the others start at once.
 pub fn extract_to(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo) {
-    let probe = cx.background_spawn({
-        let list = archives.clone();
-        async move { list.iter().map(|a| crate::archive_view::needs_password_now(a)).collect::<Vec<bool>>() }
+    let probe = cx.background_spawn(async move {
+        // (the parts of one split set are one archive: `one_per_set`; the disk is asked for the set's parts here, off the interface)
+        let list = one_per_set(archives, &|p| rf_archive::volume_set(p));
+        let need = list.iter().map(|a| crate::archive_view::needs_password_now(a)).collect::<Vec<bool>>();
+        (list, need)
     });
     cx.spawn(async move |cx| {
-        let need = probe.await;
+        let (archives, need) = probe.await;
         cx.update(|cx| {
             let mut ask = Vec::new();
             for (a, need) in archives.into_iter().zip(need) {
@@ -1542,6 +1665,20 @@ pub fn extract_pick(cx: &mut App, archives: Vec<std::path::PathBuf>) {
             let to = if archives.len() == 1 { ExtractTo::Into(dir) } else { ExtractTo::SmartInto(dir) };
             extract_to(cx, archives, to);
         });
+    })
+    .detach();
+}
+
+/// Asks for a folder (Windows' folder dialog) and moves the items there.
+pub fn move_pick(cx: &mut App, sources: Vec<std::path::PathBuf>) {
+    let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
+    let title = t!("Klasöre taşı").to_string();
+    rf_win::sta::run(move |owner| {
+        let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::Folder));
+    });
+    cx.spawn(async move |cx| {
+        let Ok(Some(dest)) = rx.await else { return };
+        cx.update(|cx| transfer(cx, Transfer::Move, sources, dest));
     })
     .detach();
 }
@@ -1581,38 +1718,43 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     // the folder holding the result, when it is a new one: opened afterwards if the user wants
     let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
     let made2 = made.clone();
+    let taken = cx.global::<crate::settings::Settings>().extract_taken;
     let (reread, noted) = reread_after();
     let work = move |t: Arc<Tracker>| {
-        let opts = crate::archive_view::options(&archive);
-        let parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let (dest, result) = match &to {
-            ExtractTo::Here => (parent.clone(), None),
-            ExtractTo::Named => {
-                let d = rf_archive::smart_extract_dir(&archive);
-                (d.clone(), Some(d))
+        // an archive inside another archive (issue 2973) is extracted from its copy and what
+        // comes out lands beside the outer archive: its own place is inside that file
+        use rf_archive::Place;
+        let mut archive = archive;
+        let mut parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        if !archive.exists() {
+            if let Some((outer, _)) = crate::archive_view::split_inside(&archive) {
+                if let Some(real) = crate::archive_view::member_file_with(&archive, &|| t.cancel.load(Ordering::Relaxed)) {
+                    parent = outer.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                    archive = real;
+                }
             }
-            ExtractTo::Into(d) => (d.clone(), Some(d.clone())),
-            // (the folder that holds the result is known once it is out: rf_archive::extract_smart_with)
-            ExtractTo::Smart => (parent.clone(), None),
-            ExtractTo::SmartInto(d) => (d.clone(), None),
+        }
+        // (stopped while the inner archive was being taken out: nothing to extract, and not a failure)
+        if t.cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let opts = crate::archive_view::options(&archive);
+        let (into, place) = match &to {
+            ExtractTo::Here => (parent.clone(), Place::Folder),
+            ExtractTo::Named => (parent.clone(), Place::Named),
+            ExtractTo::Into(d) => (d.clone(), Place::Folder),
+            ExtractTo::Smart => (parent.clone(), Place::Smart),
+            ExtractTo::SmartInto(d) => (d.clone(), Place::Smart),
         };
         // (the folder the result goes into: the archive's own, or the one picked; a folder made there is under it)
-        noted.note_made(&[match &to {
-            ExtractTo::Into(d) | ExtractTo::SmartInto(d) => d.clone(),
-            _ => parent.clone(),
-        }]);
+        noted.note_made(std::slice::from_ref(&into));
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
         let stop = || cancel.load(Ordering::Relaxed);
-        let res = match &to {
-            ExtractTo::Smart | ExtractTo::SmartInto(_) => {
-                rf_archive::extract_smart_with(&archive, &dest, &opts, &mut prog, &stop).map(|(_, r)| (r != parent).then_some(r))
-            }
-            _ => rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &stop).map(|_| result),
-        };
-        match res {
-            Ok(result) => {
-                *made2.lock() = result;
+        let mut ask = |found: &[rf_archive::Clash]| ask_taken(&t, taken, &archive, found);
+        match rf_archive::extract_asking(&archive, &into, place, &opts, &mut ask, &mut prog, &stop) {
+            Ok((_, result)) => {
+                *made2.lock() = (result != parent).then_some(result);
                 Ok(true)
             }
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
@@ -1635,6 +1777,49 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
         }
     });
     start_with(cx, title, work, Some(done));
+}
+
+/// What happens to the files whose names are taken where an archive is extracted: the question a copy asks, or what Settings says
+/// for all of them (discussion 1580).
+fn ask_taken(
+    t: &Tracker,
+    how: crate::settings::ExtractTaken,
+    archive: &std::path::Path,
+    found: &[rf_archive::Clash],
+) -> Option<Vec<rf_archive::Taken>> {
+    use crate::settings::ExtractTaken as H;
+    use rf_archive::Taken;
+    use rf_win::fastcopy::{Conflict, Resolve};
+    let all = |a: Taken| Some(vec![a; found.len()]);
+    let ask = match (how, &t.ask) {
+        (H::Ask, Some(ask)) => ask,
+        (H::Replace, _) => return all(Taken::Replace),
+        (H::Skip, _) => return all(Taken::Skip),
+        (H::KeepBoth | H::Ask, _) => return all(Taken::KeepBoth),
+    };
+    let list: Vec<Conflict> = found
+        .iter()
+        .map(|c| {
+            let there = std::fs::metadata(&c.there).ok();
+            Conflict {
+                src: archive.join(&c.name),
+                dst: c.there.clone(),
+                src_dir: false,
+                dst_dir: false,
+                src_size: c.size,
+                dst_size: there.as_ref().map_or(0, |m| m.len()),
+                src_time: u64::try_from(c.modified_ms).ok().filter(|ms| *ms > 0).map(|ms| std::time::UNIX_EPOCH + Duration::from_millis(ms)),
+                dst_time: there.and_then(|m| m.modified().ok()),
+            }
+        })
+        .collect();
+    let answers = ask(&list)?.into_iter().map(|a| match a {
+        Resolve::Replace => Taken::Replace,
+        Resolve::Skip => Taken::Skip,
+        Resolve::KeepBoth => Taken::KeepBoth,
+        Resolve::As(name) => Taken::As(name),
+    });
+    Some(answers.collect())
 }
 
 /// Creates an archive with options: a password, a 7z dictionary size, parts of a given size.
@@ -1947,6 +2132,7 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, rec
     let (reread, noted) = reread_after();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| {
         reread(cx);
+        crate::disk_usage::forget_deleted(cx, deleted.clone());
         // what was deleted leaves the tags (only what is really gone: a part that failed keeps its tags)
         crate::tags::forget_deleted(cx, deleted);
         if !permanent {
@@ -2666,6 +2852,25 @@ mod tests {
     }
 
     #[test]
+    fn the_pc_is_kept_awake_only_for_work_that_waits_for_nobody() {
+        let mut o = Ops::blank();
+        assert!(!o.works(), "nothing runs");
+        o.ops = vec![op(1, "a", OpPhase::Running, 0, 1), op(2, "b", OpPhase::Done, 1, 1)];
+        assert!(o.works());
+        o.ops[0].paused.store(true, Ordering::Relaxed);
+        assert!(!o.works(), "paused");
+        o.ops[0].paused.store(false, Ordering::Relaxed);
+        o.ops[0].asking.store(true, Ordering::Relaxed);
+        assert!(!o.works(), "a question is open");
+        o.ops[1].phase = OpPhase::Running;
+        assert!(o.works(), "the other one goes on");
+        o.ops[0].asking.store(false, Ordering::Relaxed);
+        o.ops[0].phase = OpPhase::Failed("x".into());
+        o.ops[1].phase = OpPhase::Cancelled;
+        assert!(!o.works());
+    }
+
+    #[test]
     fn a_card_waits_for_the_operation_to_have_run_a_moment_and_a_question_does_not() {
         let mut slow = op(1, "slow", OpPhase::Running, 1, 4);
         slow.started = ago(2000);
@@ -2724,19 +2929,19 @@ pub fn sync_popup(ops: &Entity<Ops>, cx: &mut App) {
         (true, None) if !in_window => {
             let Some(owner) = owner else { return };
             // the app window keeps its active look (Mica, caption) while the flyout has focus
-            gpui_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
+            gpui_platform_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
             let opened = if crate::fluent_menu::in_window_menus() { None } else { open_popup(ops, owner, cx) };
             match opened {
                 Some(h) => cx.set_global(ScPopup(Some(h))),
                 None => ops.update(cx, |o, cx| {
-                    gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+                    gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
                     o.in_window = true;
                     cx.notify();
                 }),
             }
         }
         (false, Some(h)) => {
-            gpui_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
+            gpui_platform_windows::KEEP_ACTIVE_LOOK.store(false, std::sync::atomic::Ordering::Relaxed);
             cx.set_global(ScPopup(None));
             let _ = h.update(cx, |_, w, _| w.remove_window());
         }
@@ -2774,7 +2979,7 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
         ..Default::default()
     };
     let ops = ops.clone();
-    let r = cx.open_window(opts, move |w, cx| {
+    let r = cx.open_window_sync(opts, move |w, cx| {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         if let Ok(h) = w.window_handle() {
             if let RawWindowHandle::Win32(h) = h.as_raw() {
@@ -3086,4 +3291,30 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod one_per_set_tests {
+    /// A selection with every part of a split archive in it is one archive to extract, not one per part.
+    #[test]
+    fn the_parts_of_one_split_set_are_extracted_once() {
+        use std::path::{Path, PathBuf};
+        let p = |s: &str| PathBuf::from(s);
+        // the set a path belongs to, as `rf_archive::volume_set` answers from the disk
+        let set_of = |path: &Path| -> Vec<PathBuf> {
+            let name = path.to_string_lossy().to_lowercase();
+            if name.contains("film.part") {
+                vec![p(r"C:\d\Film.part1.rar"), p(r"C:\d\Film.part2.rar"), p(r"C:\d\Film.part3.rar")]
+            } else if name.contains("backup.7z.") {
+                vec![p(r"C:\d\backup.7z.001"), p(r"C:\d\backup.7z.002")]
+            } else {
+                vec![path.to_path_buf()]
+            }
+        };
+        let picked = vec![p(r"C:\d\Film.part2.rar"), p(r"C:\d\Film.part1.rar"), p(r"C:\d\other.zip"), p(r"C:\d\film.PART3.rar"), p(r"C:\d\backup.7z.002"), p(r"C:\d\other.zip")];
+        let got = super::one_per_set(picked, &set_of);
+        assert_eq!(got, vec![p(r"C:\d\Film.part1.rar"), p(r"C:\d\other.zip"), p(r"C:\d\backup.7z.001")]);
+        // archives that are no parts of a set are all kept, in their order
+        assert_eq!(super::one_per_set(vec![p("b.zip"), p("a.zip")], &set_of), vec![p("b.zip"), p("a.zip")]);
+    }
 }

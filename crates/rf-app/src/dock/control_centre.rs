@@ -1086,7 +1086,8 @@ impl CcView {
             return;
         }
         self.closing = true;
-        super::actions::run_rustyfiles(vec!["--settings=dock".to_string()]);
+        // The card that chooses what this panel shows stands on the right island page (issue 3067). The general Dock page does not hold it.
+        super::actions::run_rustyfiles(vec!["--settings=shell/dockright".to_string()]);
         cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
     }
 
@@ -1261,6 +1262,7 @@ impl CcView {
         let lines = match ev.delta {
             ScrollDelta::Lines(p) => if p.y != 0.0 { p.y } else { p.x },
             ScrollDelta::Pixels(p) => f32::from(p.y) / 16.0,
+            // (a wheel set to one screen at a time: a page is one notch)
         };
         let notches = rf_win::appvolume::take_notches(&mut self.wheel_rest, rf_win::appvolume::notches_of_lines(lines, rf_win::appvolume::wheel_lines()));
         cx.stop_propagation();
