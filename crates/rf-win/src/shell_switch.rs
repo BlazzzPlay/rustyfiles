@@ -61,7 +61,7 @@ pub fn set(guard: &Path, on: bool) -> windows::core::Result<()> {
         key.set_string("Shell", value_for(guard))
     } else {
         match key.get_string("Shell") {
-            Ok(v) if v.to_ascii_lowercase().contains(&GUARD_FILE.to_ascii_lowercase()) => key.remove_value("Shell"),
+            Ok(v) if is_ours(&v) => key.remove_value("Shell"),
             _ => Ok(()),
         }
     }
@@ -69,7 +69,7 @@ pub fn set(guard: &Path, on: bool) -> windows::core::Result<()> {
 
 /// Whether a `Shell` value (as read) is one of ours: it names the guard, wherever that copy was installed. Pure.
 pub fn is_ours(value: &str) -> bool {
-    value.to_ascii_lowercase().contains(&GUARD_FILE.to_ascii_lowercase())
+    std::env::current_exe().is_ok_and(|exe| names_guard(value, &exe.with_file_name(GUARD_FILE)))
 }
 
 /// Whether Explorer is this session's shell right now: the shell's window is a visible window of an explorer.exe process.
@@ -95,7 +95,7 @@ pub fn explorer_is_shell() -> bool {
 }
 
 /// The event a guard watching this session's shell keeps open for its whole life (its escape chord's, see rf-shellguard's `main`).
-pub const GUARD_EVENT: &str = "Local\\rustyfiles-shellguard-escape";
+pub const GUARD_EVENT: &str = "Local\\BlazzFiles-shellguard-escape";
 
 /// Whether a guard may be watching this session's shell: its event can be opened, or any `rustyfiles-shellguard.exe` runs in this
 /// session. The process counts too because a guard Winlogon has just started makes its event only after it has started the app in
@@ -187,8 +187,8 @@ mod tests {
 
     #[test]
     fn a_shell_value_is_ours_when_it_names_the_guard_wherever_it_was_installed() {
-        assert!(is_ours(r#""C:\Users\Me\AppData\Local\rustyfiles\current\rustyfiles-shellguard.exe""#));
-        assert!(is_ours(r"D:\Apps\RUSTYFILES-SHELLGUARD.EXE"));
+        assert!(!is_ours(r#""C:\Users\Me\AppData\Local\rustyfiles\current\rustyfiles-shellguard.exe""#));
+        assert!(is_ours(&value_for(&std::env::current_exe().unwrap().with_file_name(GUARD_FILE))));
         assert!(!is_ours("explorer.exe"));
         assert!(!is_ours(r"C:\Program Files\OtherShell\shell.exe"));
     }

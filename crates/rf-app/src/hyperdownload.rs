@@ -60,6 +60,9 @@ pub fn register_host_with(settings: &crate::settings::Settings) {
     let manifest_path = dir.join("native-host.json");
     // a copy with settings of its own (a test copy) never points the user's browsers at its add-on
     let test_copy = std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some_and(|d| !d.is_empty());
+    if !test_copy && host_is_foreign(&manifest_path) {
+        return;
+    }
     if !test_copy {
         // The add-on's own registration FIRST, and waited for: Firefox's host, "Open with" for .torrent files and magnet links
         // when nothing else takes them (HyperDownload issues 6 and 7). It also writes the browsers' manifest, with the extension
@@ -110,13 +113,26 @@ pub fn refresh_host_if_stale() {
     }
 }
 
+// The browser extension uses one fixed host name across installations.
+fn host_is_foreign(manifest: &Path) -> bool {
+    HOST_KEYS.iter().any(|key| {
+        windows_registry::CURRENT_USER.open(format!(r"{key}\{HOST_NAME}"))
+            .and_then(|k| k.get_string(""))
+            .is_ok_and(|p| !manifest.as_os_str().eq_ignore_ascii_case(std::ffi::OsStr::new(&p)))
+    })
+}
+
 /// Before the add-on is removed: the browsers forget the host.
 pub fn unregister_host() {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some_and(|d| !d.is_empty()) {
         return;
     }
+    let Some(exe) = crate::addons::program(ID) else { return };
+    if host_is_foreign(&exe.with_file_name("native-host.json")) {
+        return;
+    }
     // the add-on's own entries first, while its program is still there (Firefox's host, "Open with", the magnet handler it set)
-    if let Some(exe) = crate::addons::program(ID) {
+    {
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg("--unregister");
         #[cfg(windows)]

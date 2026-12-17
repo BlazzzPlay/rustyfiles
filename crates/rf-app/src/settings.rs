@@ -3798,7 +3798,7 @@ pub fn local_data_dir() -> Option<std::path::PathBuf> {
     if let Some(d) = rf_win::portable::data_dir() {
         return Some(d);
     }
-    dirs::data_local_dir().map(|d| d.join("rustyfiles"))
+    dirs::data_local_dir().map(|d| d.join("BlazzFiles"))
 }
 
 /// `%APPDATA%\rustyfiles`, or `RUSTYFILES_CONFIG_DIR` when set (portable use, tests).
@@ -3810,7 +3810,7 @@ pub fn app_dir() -> Option<std::path::PathBuf> {
     if let Some(d) = rf_win::portable::data_dir() {
         return Some(d);
     }
-    dirs::config_dir().map(|d| d.join("rustyfiles"))
+    dirs::config_dir().map(|d| d.join("BlazzFiles"))
 }
 
 #[cfg(test)]
@@ -4166,7 +4166,7 @@ fn sync_name_index(on: bool, excluded: &[String], hard_drives: bool, drives: &[S
         // a copy with its own settings folder (tests, portable) keeps its index there too
         let dir = match std::env::var_os("RUSTYFILES_CONFIG_DIR").map(std::path::PathBuf::from).or_else(rf_win::portable::data_dir) {
             Some(cfg) => cfg.join("index"),
-            None => std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, std::path::PathBuf::from).join("rustyfiles").join("index"),
+            None => std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, std::path::PathBuf::from).join("BlazzFiles").join("index"),
         };
         // RUSTYFILES_INDEX_ROOTS="E:\;F:\" picks the roots (testing)
         let roots = match std::env::var("RUSTYFILES_INDEX_ROOTS") {

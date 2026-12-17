@@ -17,7 +17,7 @@ pub fn state_dir(arg: Option<&Path>, env: &dyn Fn(&str) -> Option<OsString>) -> 
         return PathBuf::from(d);
     }
     match env("APPDATA").filter(|d| !d.is_empty()) {
-        Some(d) => PathBuf::from(d).join("rustyfiles"),
+        Some(d) => PathBuf::from(d).join("BlazzFiles"),
         // No APPDATA (it should always be set at sign-in): next to the guard.
         None => PathBuf::from("."),
     }
@@ -62,9 +62,9 @@ mod tests {
         assert_eq!(state_dir(Some(Path::new("D:\\x")), &env), PathBuf::from("D:\\x"));
         assert_eq!(state_dir(None, &env), PathBuf::from("C:\\cfg"));
         let env = env_of(&[("APPDATA", "C:\\roaming")]);
-        assert_eq!(state_dir(None, &env), PathBuf::from("C:\\roaming").join("rustyfiles"));
+        assert_eq!(state_dir(None, &env), PathBuf::from("C:\\roaming").join("BlazzFiles"));
         let env = env_of(&[("RUSTYFILES_CONFIG_DIR", ""), ("APPDATA", "C:\\roaming")]);
-        assert_eq!(state_dir(Some(Path::new("")), &env), PathBuf::from("C:\\roaming").join("rustyfiles"));
+        assert_eq!(state_dir(Some(Path::new("")), &env), PathBuf::from("C:\\roaming").join("BlazzFiles"));
         assert_eq!(state_dir(None, &env_of(&[])), PathBuf::from("."));
     }
 

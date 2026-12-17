@@ -5786,7 +5786,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             move |_, cx| {
                 look_update(cx, |s| s.look_system_wide = !on);
                 if let Some(exe) = crate::look::ipc::exe() {
-                    if let Err(e) = rf_win::dialogs::set_start_with_windows_as("DirectLook", &exe, &["--background"], !on) {
+                    if let Err(e) = rf_win::dialogs::set_start_with_windows_as("BlazzFiles-DirectLook", &exe, &["--background"], !on) {
                         log::warn!("DirectLook start with Windows: {e}");
                     }
                 }
@@ -6640,8 +6640,8 @@ fn download_update_now(cx: &mut App) {
 const REPO_URL: &str = "https://github.com/gelenmedya/rustyfiles";
 const SITE_URL: &str = "https://rustyfiles.com";
 const DISCORD_URL: &str = "https://discord.gg/rustyfiles";
-const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
-const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
+const ISSUES_URL: &str = "https://github.com/BlazzzPlay/rustyfiles/issues/new";
+const RELEASES_URL: &str = "https://github.com/BlazzzPlay/rustyfiles/releases";
 
 /// The About page's top: the logo beside the name (the brand wordmark, as on rustyfiles.com and the speed test card), drawn once per
 /// theme at twice its size so it stays sharp up to 200 % scaling.
@@ -6702,9 +6702,9 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         card(
             p,
             L::FolderOpen,
-            "rustyfiles",
+            "BlazzFiles",
             Some(&version),
-            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("rustyfiles {ver}")))),
+            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("BlazzFiles {ver}")))),
         ),
         update_card(p, &s),
         section(p, "GitHub"),

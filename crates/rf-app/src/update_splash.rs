@@ -96,7 +96,7 @@ fn play(send: impl Fn(Arc<RenderImage>) -> bool) {
 /// installed place was looked at; a portable copy lives in a folder of its own, so its new window was never seen, and the splash
 /// stayed until its two minutes were up.
 fn installed_exe() -> Option<PathBuf> {
-    exe_from_args(std::env::args()).or_else(|| Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("rustyfiles").join("current").join("rustyfiles.exe")))
+    exe_from_args(std::env::args()).or_else(|| Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("BlazzFiles").join("current").join("rustyfiles.exe")))
 }
 
 /// The `--exe=<path>` among the arguments.
@@ -198,9 +198,9 @@ pub fn run() {
 /// None when it could not be started: the update then shows Velopack's own progress box.
 pub fn launch() -> Option<std::process::Child> {
     let me = std::env::current_exe().ok()?;
-    let dir = std::env::temp_dir().join("rustyfiles-update");
+    let dir = std::env::temp_dir().join("BlazzFiles-update");
     let _ = std::fs::create_dir_all(&dir);
-    let copy = dir.join("rustyfiles-update.exe");
+    let copy = dir.join("BlazzFiles-update.exe");
     std::fs::copy(&me, &copy).ok()?;
     // The copy's working directory is the temporary folder, said here and not inherited: a copy that stood in the installed folder
     // kept the updater from renaming it, and the update gave up after ten tries (`rf_win::ownfolder` has the whole story; the

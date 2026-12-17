@@ -10,15 +10,16 @@ use std::time::Duration;
 use velopack::sources::GithubSource;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+pub const REPO: &str = "https://github.com/BlazzzPlay/rustyfiles";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
-pub const APP_ID: &str = "velopack.rustyfiles";
+const PACK_ID: &str = "BlazzFiles";
+pub const APP_ID: &str = "velopack.BlazzFiles";
 
 /// The id this copy's windows have on the taskbar: the portable copy's own, so that its windows neither group under the installed
 /// copy's pinned button nor start the installed copy from it (discussion 1208). Notifications keep [`APP_ID`], which is the one
 /// a shortcut is registered for.
 pub fn window_app_id() -> &'static str {
-    if rf_win::portable::data_dir().is_some() { "velopack.rustyfiles.portable" } else { APP_ID }
+    if rf_win::portable::data_dir().is_some() { "velopack.BlazzFiles.portable" } else { APP_ID }
 }
 
 /// Whether a process started with this first argument may apply a waiting update as it starts. Velopack does that before any code
@@ -57,13 +58,12 @@ pub fn startup() {
     let first = std::env::args().nth(1);
     // one value only: the settings are loaded properly later, with their side effects (a full parse here also delayed every forwarded launch)
     let dismissed = crate::settings::Settings::dismissed_update_only();
-    let pending = dismissed.as_ref().and_then(|_| manager()).and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
+    // The local package cache can contain unrelated packages. Never auto-apply one.
+    let pending = manager().and_then(|um| um.get_update_pending_restart());
+    let own = pending.as_ref().is_some_and(|asset| asset.PackageId == PACK_ID);
     VelopackApp::build()
-        .set_auto_apply_on_startup(applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
-        .on_after_install_fast_callback(|_| {
-            after_install_or_update();
-            dialogs_on_by_default();
-        })
+        .set_auto_apply_on_startup(own && applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_ref().map(|a| a.Version.as_str()), dismissed.as_deref()))
+        .on_after_install_fast_callback(|_| after_install_or_update())
         .on_after_update_fast_callback(|_| after_install_or_update())
         .on_before_uninstall_fast_callback(|_| before_uninstall())
         .run();
@@ -80,8 +80,8 @@ fn after_install_or_update() {
     if rf_win::dialogs::starts_with_windows() {
         let _ = rf_win::dialogs::set_start_with_windows(&me, true);
     }
-    if rf_win::dialogs::starts_with_windows_as("DirectLook") {
-        let _ = rf_win::dialogs::set_start_with_windows_as("DirectLook", &me.with_file_name("directlook.exe"), &["--background"], true);
+    if rf_win::dialogs::starts_with_windows_as("BlazzFiles-DirectLook") {
+        let _ = rf_win::dialogs::set_start_with_windows_as("BlazzFiles-DirectLook", &me.with_file_name("directlook.exe"), &["--background"], true);
     }
     let _ = crate::dialog_registration(crate::DialogReg::Follow);
     // the icon the user chose for rustyfiles' shortcuts (the update wrote them with the default)
@@ -91,13 +91,6 @@ fn after_install_or_update() {
     }
 }
 
-/// A fresh install turns on rustyfiles' Open/Save dialogs (per user, no admin rights; Settings →
-/// Advanced turns them off). Updates don't, so someone who turned them off keeps them off.
-fn dialogs_on_by_default() {
-    if !rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES) {
-        let _ = crate::dialog_registration(crate::DialogReg::Enable);
-    }
-}
 
 /// Everything rustyfiles changed in Windows goes back (settings in %APPDATA% stay).
 fn before_uninstall() {
@@ -112,7 +105,7 @@ fn before_uninstall() {
         log::info!("uninstall: the Windows shell was given back to Explorer");
     }
     let none = Path::new("");
-    let _ = rf_win::dialogs::set_start_with_windows_as("DirectLook", none, &[], false);
+    let _ = rf_win::dialogs::set_start_with_windows_as("BlazzFiles-DirectLook", none, &[], false);
     let _ = rf_win::dialogs::set_start_with_windows(none, false);
     // Explorer's auto-hide, if the Dock turned it on, back to the user's own value
     if let Some(dir) = crate::settings::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
@@ -282,8 +275,14 @@ pub fn takes_betas(switch_on: bool, this_version: &str) -> bool {
 }
 
 fn manager() -> Option<UpdateManager> {
-    let betas = takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), env!("CARGO_PKG_VERSION"));
-    UpdateManager::new(GithubSource::new(REPO, None, betas), None, None).ok()
+    let open = |betas| UpdateManager::new(GithubSource::new(REPO, None, betas), None, None).ok().filter(|um| um.get_app_id() == PACK_ID);
+    let um = open(false)?;
+    // Velopack's package version, not Cargo's upstream version, identifies prerelease installs.
+    if takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), &um.get_current_version_as_string()) {
+        open(true)
+    } else {
+        Some(um)
+    }
 }
 
 /// This build's version (Velopack's when installed, else the crate's). Read once.
@@ -407,7 +406,7 @@ fn check_with(download: bool, quiet: bool) {
     // taking it now makes the one restart land on the newest version (the user, 2026-12-08: a copy found an update and could not look
     // again, and one several releases behind should come up to the newest in one update). Without anything newer, or when the feed
     // cannot be reached, the waiting update stays as it was.
-    let waiting = um.get_update_pending_restart();
+    let waiting = um.get_update_pending_restart().filter(|a| a.PackageId == PACK_ID);
     if let Some(ready) = &waiting {
         learn_importance(&ready.Version);
     }
@@ -430,6 +429,10 @@ fn check_with(download: bool, quiet: bool) {
             keep_waiting("nothing newer in the feed");
         }
         Some(Ok(UpdateCheck::UpdateAvailable(mut info))) => {
+            if info.TargetFullRelease.PackageId != PACK_ID || info.DeltasToTarget.iter().any(|a| a.PackageId != PACK_ID) {
+                set(State::Failed("Unexpected update package".into()));
+                return;
+            }
             let deltas: Vec<u64> = info.DeltasToTarget.iter().map(|a| a.Size).collect();
             if !deltas.is_empty() && !deltas_are_the_smaller_download(&deltas, info.TargetFullRelease.Size) {
                 log::info!("update: {} deltas ({:?} bytes) against a full package of {} bytes: taking the full one", deltas.len(), deltas, info.TargetFullRelease.Size);
@@ -562,7 +565,7 @@ pub fn restart_to_update() {
     crate::dock::control::stop_for_update();
     let asset = match pending {
         Some(info) => info.TargetFullRelease.clone(),
-        None => match um.get_update_pending_restart() {
+        None => match um.get_update_pending_restart().filter(|a| a.PackageId == PACK_ID) {
             Some(asset) => asset,
             None => return,
         },
@@ -614,67 +617,24 @@ pub fn donate_answered(s: &mut crate::settings::Settings, donated: bool) {
     s.donate_seen = s.donate_seen.saturating_add(1);
 }
 
-/// Counted at each start of the app (not for test copies or a dialog-only start). The very first start of a new install also
-/// makes rustyfiles the file manager (`first_start_defaults`).
+/// Count starts without taking over Windows folder or dialog handlers; these are opt-in.
 pub fn count_start(cx: &mut gpui_kit::App) {
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() {
         return;
     }
     let now = chrono::Utc::now().timestamp_millis();
-    let first = cx.global::<crate::settings::Settings>().first_start_ms == 0;
+
     crate::settings::update(cx, |s| {
         if s.first_start_ms == 0 {
             s.first_start_ms = now;
         }
         s.starts = s.starts.saturating_add(1);
     });
-    if first {
-        first_start_defaults(cx);
-    }
-}
-
-/// Whether the first start takes over folders: not for a portable copy (it leaves the registry alone) and not when another file
-/// manager already opens folders for this user (taking that over would be a surprise; Quick setup offers it instead).
-fn takes_over_at_first_start(portable: bool, other_handler: bool) -> bool {
-    !portable && !other_handler
-}
-
-/// A new install opens folders in rustyfiles from the start (the user, 2026-12-07: "otherwise why would they download it"):
-/// the default file manager (Win+E, folders on the desktop, other programs' "Show in folder") and the catch of the Explorer windows
-/// other programs open, which closes the gap the registration leaves. Existing installs keep what they chose; Quick setup on Home
-/// offers it. Both are undone by their switches in Settings and by uninstalling.
-fn first_start_defaults(cx: &mut gpui_kit::App) {
-    let portable = rf_win::portable::data_dir().is_some();
-    cx.spawn(async move |cx| {
-        let taken = cx
-            .background_executor()
-            .spawn(async move {
-                let classes = rf_win::default_fm::CLASSES;
-                let other = rf_win::default_fm::other_folder_handler(classes).is_some_and(|o| o.program_exists);
-                if !takes_over_at_first_start(portable, other) {
-                    return false;
-                }
-                let Ok(exe) = std::env::current_exe().map(|e| rf_win::package::launch_path(&e)) else { return false };
-                if let Err(e) = rf_win::default_fm::enable(&exe.display().to_string(), classes) {
-                    log::warn!("first start: default file manager: {e:#}");
-                    return false;
-                }
-                let on = rf_win::default_fm::is_enabled(classes);
-                crate::DEFAULT_FM.store(on, std::sync::atomic::Ordering::Relaxed);
-                on
-            })
-            .await;
-        if taken {
-            log::warn!("first start: rustyfiles is the file manager");
-            let _ = cx.update(|cx| crate::settings::update(cx, |s| s.catch_explorer_windows = true));
-        }
-    })
-    .detach();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DAY_MS, build_stamp, donate_answered, donate_due, is_beta, star_due, takes_betas, takes_over_at_first_start, within};
+    use super::{DAY_MS, build_stamp, donate_answered, donate_due, is_beta, star_due, takes_betas, within};
 
     #[test]
     fn the_build_stamp_reads_year_first() {
@@ -682,12 +642,11 @@ mod tests {
         assert_eq!(build_stamp(&when), "2026.10.26 07:33");
     }
 
-    /// A new install takes over folders, unless it is a portable copy or another file manager opens them already.
     #[test]
-    fn the_first_start_takes_over_folders_only_when_nothing_else_does() {
-        assert!(takes_over_at_first_start(false, false));
-        assert!(!takes_over_at_first_start(true, false), "a portable copy leaves the registry alone");
-        assert!(!takes_over_at_first_start(false, true), "another file manager is kept");
+    fn updates_are_for_the_fork_only() {
+        assert_eq!(super::REPO, "https://github.com/BlazzzPlay/rustyfiles");
+        assert_eq!(super::PACK_ID, "BlazzFiles");
+        assert_eq!(super::APP_ID, "velopack.BlazzFiles");
     }
     use std::time::Duration;
 
@@ -700,7 +659,7 @@ mod tests {
             .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
             .build()
             .into();
-        let body = agent.get("https://api.github.com/repos/gelenmedya/rustyfiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
+        let body = agent.get("https://api.github.com/repos/BlazzzPlay/rustyfiles/releases?per_page=1").call().unwrap().body_mut().read_to_string().unwrap();
         println!("{} bytes", body.len());
         assert!(body.contains("releases.win.json"));
     }

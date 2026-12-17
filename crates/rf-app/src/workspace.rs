@@ -9469,7 +9469,7 @@ fn drop_with_keys(sources: Vec<PathBuf>, dest: PathBuf, ctrl: bool, shift: bool,
 /// (issue 2705) and only swept a day later. The transfer is their last use once every item has arrived. Anything mixed or
 /// elsewhere returns None so a folder the user owns is never removed.
 fn staged_drop_dir(sources: &[PathBuf], temp: &Path) -> Option<PathBuf> {
-    let root = temp.join("rustyfiles-drop");
+    let root = temp.join("BlazzFiles-drop");
     let mut dir: Option<PathBuf> = None;
     for source in sources {
         let rest = source.strip_prefix(&root).ok()?;
@@ -9491,7 +9491,7 @@ fn staged_drop_dir(sources: &[PathBuf], temp: &Path) -> Option<PathBuf> {
 
 /// The folder under TEMP where drops from archivers are kept (see [`hold_archiver_drop`]).
 fn drops_dir(temp: &Path) -> PathBuf {
-    temp.join("rustyfiles-drops")
+    temp.join("BlazzFiles-drops")
 }
 
 /// Removes the drops kept more than a day ago: what a transfer that never finished left there (at every start and before a new
@@ -9661,7 +9661,7 @@ mod archiver_drop_tests {
         std::fs::write(seven.join("doc.txt"), b"inside the archive").unwrap();
         std::fs::write(seven.join("folder").join("deep.txt"), b"deeper").unwrap();
         let (held, here) = hold_archiver_drop(vec![seven.join("doc.txt"), seven.join("folder")], &temp);
-        assert!(held.iter().all(|p| p.starts_with(temp.join("rustyfiles-drops"))), "{held:?}");
+        assert!(held.iter().all(|p| p.starts_with(temp.join("BlazzFiles-drops"))), "{held:?}");
         let here = here.expect("kept in a folder of its own");
         assert!(held.iter().all(|p| p.starts_with(&here)), "the folder to clean up holds them all");
         // the archiver deletes its folder when the drop returns: what the transfer will read is still there
@@ -9682,12 +9682,12 @@ mod archiver_drop_tests {
     #[test]
     fn one_staging_folder_is_recognised_and_mixed_sources_are_left_alone() {
         let temp = std::env::temp_dir().join(format!("rfstaged{}", std::process::id()));
-        let here = temp.join("rustyfiles-drop").join("123-456-0");
+        let here = temp.join("BlazzFiles-drop").join("123-456-0");
         let sources = vec![here.join("a.txt"), here.join("folder").join("b.txt")];
         assert_eq!(super::staged_drop_dir(&sources, &temp), Some(here.clone()));
         assert_eq!(super::staged_drop_dir(&[here.join("a.txt"), temp.join("mine.txt")], &temp), None);
         assert_eq!(super::staged_drop_dir(&[here.clone()], &temp), None);
-        assert_eq!(super::staged_drop_dir(&[temp.join("rustyfiles-drop").join("..").join("mine.txt")], &temp), None);
+        assert_eq!(super::staged_drop_dir(&[temp.join("BlazzFiles-drop").join("..").join("mine.txt")], &temp), None);
     }
 
     /// A drop kept more than a day ago goes at the next sweep (every start); today's stays.
@@ -10403,7 +10403,7 @@ impl Render for Workspace {
         });
         // Taskbar title follows the active folder. With a plain hyphen, as Windows' own titles have ("Downloads - File Explorer");
         // the em dash was the odd one out on the taskbar and in Alt+Tab (discussion 861).
-        let title = format!("{} - rustyfiles", self.active_tab().read(cx).title(cx));
+        let title = format!("{} - BlazzFiles", self.active_tab().read(cx).title(cx));
         if title != self.last_title {
             window.set_window_title(&title);
             self.last_title = title;

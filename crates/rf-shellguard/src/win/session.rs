@@ -27,7 +27,7 @@ pub struct Names {
 
 impl Names {
     pub fn real() -> Names {
-        Names { shell_ready: "ShellReadyEvent".into(), escape: "Local\\rustyfiles-shellguard-escape".into() }
+        Names { shell_ready: "ShellReadyEvent".into(), escape: "Local\\BlazzFiles-shellguard-escape".into() }
     }
 
     pub fn test() -> Names {

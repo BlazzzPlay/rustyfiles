@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::shortcut;
 
 /// The name Velopack gives the shortcuts (the package title).
-const LINK: &str = "rustyfiles.lnk";
+const LINK: &str = "BlazzFiles.lnk";
 
 /// The places rustyfiles' shortcuts are kept in: the Start menu's programs, the desktop, the taskbar's pins.
 pub fn candidates() -> Vec<PathBuf> {

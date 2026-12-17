@@ -139,7 +139,7 @@ pub enum Progress {
 /// `%LOCALAPPDATA%/rustyfiles/bench`: local, never the roaming settings folder (a roaming
 /// profile would carry 100 000 test files around).
 pub fn bench_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("rustyfiles").join("bench")
+    std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("BlazzFiles").join("bench")
 }
 
 /// rustyfiles kept running in the background between its runs, as it is for everyone who has that setting on (the default of a new

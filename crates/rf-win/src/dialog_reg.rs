@@ -18,12 +18,15 @@ fn registered(classes_root: &str, clsid: &str) -> Option<String> {
 }
 
 fn ours(path: &str) -> bool {
-    path.to_lowercase().ends_with(DLL_NAME)
+    let path = std::path::Path::new(path);
+    path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(DLL_NAME))
+        && path.components().any(|c| c.as_os_str().eq_ignore_ascii_case("BlazzFiles"))
 }
 
 /// Points both classes at `dll`.
 pub fn enable(dll: &str, classes_root: &str) -> anyhow::Result<()> {
     anyhow::ensure!(std::path::Path::new(dll).exists(), "{dll} not found");
+    anyhow::ensure!(CLSIDS.iter().all(|c| registered(classes_root, c).is_none_or(|p| ours(&p))), "Another application owns the dialog handler");
     for c in CLSIDS {
         let k = CURRENT_USER.create(server_key(classes_root, c))?;
         k.set_string("", dll)?;
@@ -84,7 +87,7 @@ mod tests {
     #[test]
     fn enable_disable_heal_in_scratch_key() {
         let root = format!(r"Software\rustyfiles-dlg-test-{}\Classes", std::process::id());
-        let dir = std::env::temp_dir().join(format!("rf-dlg-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rf-dlg-{}", std::process::id())).join("BlazzFiles");
         std::fs::create_dir_all(&dir).unwrap();
         let dll = dir.join(DLL_NAME);
         std::fs::write(&dll, b"x").unwrap();
@@ -112,7 +115,8 @@ mod tests {
         assert!(!is_enabled(&root));
         // someone else's server stays
         let k = CURRENT_USER.create(server_key(&root, CLSIDS[0])).unwrap();
-        k.set_string("", r"C:\Other\dialog.dll").unwrap();
+        k.set_string("", r"C:\rustyfiles\dialog\rustyfiles_dialog.dll").unwrap();
+        assert!(enable(&moved, &root).is_err());
         disable(&root).unwrap();
         assert!(registered(&root, CLSIDS[0]).is_some());
         let _ = CURRENT_USER.remove_tree(format!(r"Software\rustyfiles-dlg-test-{}", std::process::id()));

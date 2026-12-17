@@ -53,9 +53,9 @@ pub fn enable(exe: &str, classes_root: &str) -> anyhow::Result<()> {
 /// app opens them is the user's choice (Windows keeps it signed; no program may set it).
 /// (Windows types a file by its last extension: a `.tar.gz` is a `.gz` to it.)
 pub const ARCHIVE_EXTS: [&str; 13] = [".zip", ".7z", ".rar", ".tar", ".tgz", ".txz", ".tzst", ".tbz2", ".tbz", ".gz", ".bz2", ".xz", ".zst"];
-const PROGID: &str = "rustyfiles.Archive";
+const PROGID: &str = "BlazzFiles.Archive";
 /// Name under RegisteredApplications (`ms-settings:defaultapps?registeredAppUser=rustyfiles`).
-pub const APP_NAME: &str = "rustyfiles";
+pub const APP_NAME: &str = "BlazzFiles";
 
 /// `Software` for `Software\Classes` (tests use a scratch root).
 fn software_root(classes_root: &str) -> &str {
@@ -77,16 +77,16 @@ pub fn register_app(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     base.create(format!(r"{PROGID}\shell\open\command"))?.set_string("", format!("\"{exe}\" \"%1\""))?;
     // the name and icon "Open with" / Default apps show for this handler
     let app = base.create(format!(r"{PROGID}\Application"))?;
-    app.set_string("ApplicationName", "rustyfiles")?;
+    app.set_string("ApplicationName", APP_NAME)?;
     app.set_string("ApplicationIcon", format!("\"{exe}\",0"))?;
-    app.set_string("ApplicationCompany", "rustyfiles")?;
+    app.set_string("ApplicationCompany", APP_NAME)?;
     for e in ARCHIVE_EXTS {
         base.create(format!(r"{e}\OpenWithProgids"))?.set_string(PROGID, "")?;
     }
     let root = software_root(classes_root);
-    let caps_path = format!(r"{root}\rustyfiles\Capabilities");
+    let caps_path = format!(r"{root}\BlazzFiles\Capabilities");
     let caps = CURRENT_USER.create(&caps_path)?;
-    caps.set_string("ApplicationName", "rustyfiles")?;
+    caps.set_string("ApplicationName", APP_NAME)?;
     caps.set_string("ApplicationDescription", crate::tr::tr("Hızlı dosya yöneticisi"))?;
     let fa = caps.create("FileAssociations")?;
     for e in ARCHIVE_EXTS {
@@ -106,7 +106,7 @@ fn unregister_app(classes_root: &str) {
         }
     }
     let root = software_root(classes_root);
-    let _ = CURRENT_USER.remove_tree(format!(r"{root}\rustyfiles"));
+    let _ = CURRENT_USER.remove_tree(format!(r"{root}\BlazzFiles"));
     if let Ok(k) = CURRENT_USER.options().read().write().open(format!(r"{root}\RegisteredApplications")) {
         let _ = k.remove_value(APP_NAME);
     }
@@ -128,7 +128,7 @@ fn app_registered(exe: &str, classes_root: &str) -> bool {
         && CURRENT_USER.open(format!(r"{classes_root}\{PROGID}")).and_then(|k| k.get_string("")).is_ok_and(|d| d == type_name())
         // written before a type was added to `ARCHIVE_EXTS`: written again
         && CURRENT_USER
-            .open(format!(r"{}\rustyfiles\Capabilities\FileAssociations", software_root(classes_root)))
+            .open(format!(r"{}\BlazzFiles\Capabilities\FileAssociations", software_root(classes_root)))
             .is_ok_and(|k| ARCHIVE_EXTS.iter().all(|e| k.get_string(e).is_ok_and(|p| p == PROGID)))
 }
 
@@ -136,8 +136,16 @@ fn verb_command(classes_root: &str, verb: &str) -> Option<String> {
     CURRENT_USER.open(format!(r"{classes_root}\{verb}\command")).and_then(|k| k.get_string("")).ok()
 }
 
+// The upstream executable has the same name. Compare the full path with our own registration.
 fn ours(classes_root: &str, verb: &str) -> bool {
-    verb_command(classes_root, verb).is_some_and(|v| v.to_lowercase().contains("rustyfiles"))
+    let Some(command) = verb_command(classes_root, verb) else { return false };
+    let Some(program) = program_of(&command) else { return false };
+    let expected = if verb == r"Directory\shell\open" {
+        CURRENT_USER.open(backup_key(classes_root)).and_then(|k| k.get_string("Owner")).ok().map(std::path::PathBuf::from)
+    } else {
+        verb_command(classes_root, &format!(r"{PROGID}\shell\open")).and_then(|c| program_of(&c))
+    };
+    expected.is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(program.as_os_str()))
 }
 
 /// Our old archive verb overrides go (another app's own ones stay).
@@ -205,7 +213,7 @@ pub fn other_folder_handler(classes_root: &str) -> Option<OtherHandler> {
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "open".into());
     let command = verb_command(classes_root, &format!(r"Directory\shell\{verb}"))?;
-    if command.to_lowercase().contains("rustyfiles") {
+    if ours(classes_root, &format!(r"Directory\shell\{verb}")) {
         return None;
     }
     let program = program_of(&command);
@@ -215,7 +223,7 @@ pub fn other_folder_handler(classes_root: &str) -> Option<OtherHandler> {
 
 /// Where the other handler's values are kept while ours stand in their place (see [`take_over_folders`]).
 fn backup_key(classes_root: &str) -> String {
-    format!(r"{}\rustyfiles\FolderHandlerBackup", software_root(classes_root))
+    format!(r"{}\BlazzFiles\FolderHandlerBackup", software_root(classes_root))
 }
 
 /// Puts our command in the place of another program's folder handler (`Directory\shell`), keeping its values to be put back by
@@ -230,6 +238,7 @@ pub fn take_over_folders(exe: &str, classes_root: &str) -> anyhow::Result<()> {
         backup.set_string("OpenCommand", verb_command(classes_root, r"Directory\shell\open").unwrap_or_default())?;
         backup.set_string("Saved", "1")?;
     }
+    backup.set_string("Owner", exe)?;
     shell.set_string("", "open")?;
     set_command(&base, r"Directory\shell\open\command", &format!("\"{exe}\" \"%1\""))?;
     Ok(())
@@ -238,7 +247,7 @@ pub fn take_over_folders(exe: &str, classes_root: &str) -> anyhow::Result<()> {
 /// Puts back what [`take_over_folders`] replaced (nothing when it never ran).
 fn give_back_folders(classes_root: &str) {
     let Ok(backup) = CURRENT_USER.open(backup_key(classes_root)) else { return };
-    if backup.get_string("Saved").is_err() {
+    if backup.get_string("Saved").is_err() || !ours(classes_root, r"Directory\shell\open") {
         return;
     }
     let (default, open) = (backup.get_string("ShellDefault").unwrap_or_default(), backup.get_string("OpenCommand").unwrap_or_default());
@@ -260,9 +269,11 @@ fn give_back_folders(classes_root: &str) {
 /// had taken its place.
 pub fn disable(classes_root: &str) -> anyhow::Result<()> {
     let base = CURRENT_USER.create(classes_root)?;
-    for sub in [r"Folder\shell\open", r"Folder\shell\explore", WIN_E_CLSID] {
-        // missing keys are fine
-        let _ = base.remove_tree(sub);
+    let win_e = format!(r"{WIN_E_CLSID}\shell\opennewwindow");
+    for sub in [r"Folder\shell\open", r"Folder\shell\explore", win_e.as_str()] {
+        if ours(classes_root, sub) {
+            let _ = base.remove_tree(sub);
+        }
     }
     // Only our open verbs go. The rest of each class may hold a choice of the user.
     for (clsid, _) in SHELL_CLASS_VERBS {
@@ -277,22 +288,13 @@ pub fn disable(classes_root: &str) -> anyhow::Result<()> {
 }
 
 pub fn is_enabled(classes_root: &str) -> bool {
-    CURRENT_USER
-        .open(format!(r"{classes_root}\Folder\shell\open\command"))
-        .and_then(|k| k.get_string(""))
-        .map(|v| v.to_lowercase().contains("rustyfiles"))
-        .unwrap_or(false)
+    ours(classes_root, r"Folder\shell\open")
 }
 
 /// The exe our `Folder\shell\open` command points at (None when not enabled).
 pub fn registered_exe(classes_root: &str) -> Option<std::path::PathBuf> {
-    let v = CURRENT_USER.open(format!(r"{classes_root}\Folder\shell\open\command")).and_then(|k| k.get_string("")).ok()?;
-    let v = v.trim();
-    let exe = match v.strip_prefix('"') {
-        Some(rest) => rest.split('"').next()?,
-        None => v.split(' ').next()?,
-    };
-    exe.to_lowercase().contains("rustyfiles").then(|| exe.into())
+    if !is_enabled(classes_root) { return None; }
+    program_of(&verb_command(classes_root, r"Folder\shell\open")?)
 }
 
 /// While we are the default, a registered exe that no longer exists (moved, rebuilt elsewhere,
@@ -309,7 +311,7 @@ pub fn heal(current: &str, classes_root: &str) -> bool {
     match registered_exe(classes_root) {
         Some(old) if !old.exists() => enable(current, classes_root).is_ok(),
         Some(_) => false,
-        None if verb_command(classes_root, r"Folder\shell\explore").is_some_and(|c| c.to_lowercase().contains("rustyfiles")) => {
+        None if ours(classes_root, r"Folder\shell\explore") && verb_command(classes_root, r"Folder\shell\open").is_none_or(|c| c.trim().is_empty()) => {
             enable(current, classes_root).is_ok()
         }
         None => false,
@@ -356,7 +358,7 @@ pub fn is_shell_place(arg: &str) -> bool {
 /// argument we hand to it can come straight back (a server root like `\\nas`, a folder that
 /// looked like a file). Forwards are remembered for a few seconds to break such a loop.
 fn forward_log() -> std::path::PathBuf {
-    std::env::temp_dir().join("rustyfiles-forward.txt")
+    std::env::temp_dir().join("BlazzFiles-forward.txt")
 }
 
 fn now_ms() -> u128 {
@@ -411,6 +413,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upstream_folder_command_survives_repair_and_cleanup() {
+        let root = format!(r"Software\BlazzFiles-test-owner-{}\Classes", std::process::id());
+        enable(r"C:\BlazzFiles\current\rustyfiles.exe", &root).unwrap();
+        let upstream = r#""C:\rustyfiles\current\rustyfiles.exe" "%1""#;
+        let base = CURRENT_USER.create(&root).unwrap();
+        set_command(&base, r"Folder\shell\open\command", upstream).unwrap();
+        assert!(!is_enabled(&root));
+        assert!(!heal(&std::env::current_exe().unwrap().display().to_string(), &root));
+        disable(&root).unwrap();
+        assert_eq!(verb_command(&root, r"Folder\shell\open").as_deref(), Some(upstream));
+        let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
+    }
+
+    #[test]
     fn enable_disable_in_scratch_key() {
         let root = format!(r"Software\rustyfiles-test-{}\Classes", std::process::id());
         enable(r"C:\x\rustyfiles.exe", &root).unwrap();
@@ -424,7 +440,7 @@ mod tests {
         // Windows' own archive handlers stay Explorer's
         assert!(!ARCHIVE_VERBS.iter().any(|v| ours(&root, v)));
         assert!(app_registered(r"C:\x\rustyfiles.exe", &root));
-        let fa = CURRENT_USER.open(format!(r"Software\rustyfiles-test-{}\rustyfiles\Capabilities\FileAssociations", std::process::id())).unwrap();
+        let fa = CURRENT_USER.open(format!(r"Software\rustyfiles-test-{}\BlazzFiles\Capabilities\FileAssociations", std::process::id())).unwrap();
         assert_eq!(fa.get_string(".zip").unwrap(), PROGID);
         // an older registration: its archive verb overrides go
         let base = CURRENT_USER.create(&root).unwrap();
@@ -473,7 +489,7 @@ mod tests {
     #[test]
     fn a_registration_from_before_an_archive_type_was_added_gains_it() {
         let root = format!(r"Software\rustyfiles-types-{}\Classes", std::process::id());
-        let fa = format!(r"Software\rustyfiles-types-{}\rustyfiles\Capabilities\FileAssociations", std::process::id());
+        let fa = format!(r"Software\rustyfiles-types-{}\BlazzFiles\Capabilities\FileAssociations", std::process::id());
         let progids = format!(r"{root}\.gz\OpenWithProgids");
         enable(r"C:\x\rustyfiles.exe", &root).unwrap();
         assert_eq!(CURRENT_USER.open(&fa).unwrap().get_string(".gz").unwrap(), PROGID);

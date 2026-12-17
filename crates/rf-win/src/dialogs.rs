@@ -70,7 +70,7 @@ pub fn pick(owner: HWND, title: &str, kind: Pick<'_>) -> Option<PathBuf> {
 }
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "rustyfiles";
+const RUN_VALUE: &str = "BlazzFiles";
 
 /// Whether the app starts with Windows (HKCU Run entry, no admin rights needed).
 pub fn starts_with_windows() -> bool {
@@ -102,7 +102,7 @@ pub fn set_start_with_windows(exe: &Path, on: bool) -> windows::core::Result<()>
 
 /// The sign-in task's name: one per user (the root folder of the Task Scheduler is shared by every account of the PC).
 fn sign_in_task_name() -> String {
-    format!("rustyfiles start ({})", std::env::var("USERNAME").unwrap_or_default())
+    format!("BlazzFiles start ({})", std::env::var("USERNAME").unwrap_or_default())
 }
 
 fn xml_escape(s: &str) -> String {
