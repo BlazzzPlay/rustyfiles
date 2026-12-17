@@ -41,7 +41,21 @@ jobs:
           shared-key: release-x64
           save-if: false
       - name: Release build
-        run: cargo build --release -p rf-app -p rf-dialog
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+      - name: Install vpk
+        if: github.ref == 'refs/heads/feat/windows-transfer-queue'
+        run: dotnet tool install -g vpk --version 1.2.161
+      - name: Pack and check BlazzFiles (x64)
+        if: github.ref == 'refs/heads/feat/windows-transfer-queue'
+        shell: pwsh
+        run: ./scripts/pack-blazzfiles.ps1
+      - name: Upload unsigned prerelease assets
+        if: github.ref == 'refs/heads/feat/windows-transfer-queue'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: BlazzFiles-x64
+          path: Releases/
+          if-no-files-found: error
 
   build-arm64:
     # Windows on ARM: cross-compiled on the x64 runner, so it is built but not tested (the tests above cover the shared code).
