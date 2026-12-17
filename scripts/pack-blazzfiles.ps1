@@ -12,7 +12,7 @@ Copy-Item LICENSE publish
 # As in release.yml, the hook only replaces the execution stub. Keep the launcher outside publish.
 $launcher = Resolve-Path target/release/rustyfiles-launcher.exe
 $hook = "powershell -NoProfile -ExecutionPolicy Bypass -File $PSScriptRoot/vpk-sign.ps1 $launcher {{file}}"
-vpk pack -u BlazzFiles -v $version -p publish -e rustyfiles.exe --packTitle BlazzFiles --packAuthors 'Özer Güzel' `
+vpk pack -u BlazzFiles -v $version -r win-x64 -c win -p publish -e rustyfiles.exe --packTitle BlazzFiles --packAuthors 'Özer Güzel' `
     -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor '#ff6a1a' `
     --signParallel 1 --signTemplate $hook
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -29,10 +29,13 @@ try {
     foreach ($file in ($files + 'LICENSE')) {
         if (!$zip.GetEntry("current/$file").Length) { throw "Missing or empty current/$file" }
     }
-    $stream = $zip.GetEntry('rustyfiles.exe').Open()
+    # Velopack names the root stub after the package, not the executable in current/.
+    $entry = $zip.GetEntry('BlazzFiles.exe')
+    if (!$entry) { throw "Missing BlazzFiles.exe; ZIP entries: $($zip.Entries.FullName -join ', ')" }
+    $stream = $entry.Open()
     try {
         if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash $launcher).Hash) {
-            throw 'The portable root rustyfiles.exe is not our launcher'
+            throw 'The portable root BlazzFiles.exe is not our launcher'
         }
     } finally { $stream.Dispose() }
 } finally { $zip.Dispose() }
